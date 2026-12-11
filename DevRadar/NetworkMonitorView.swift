@@ -156,15 +156,12 @@ struct NetworkMonitorView: View {
         }
         .onAppear {
             trafficMonitor.start()
-            trafficMonitor.setConnectionInspectionEnabled(true)
             updateStableOrder()
         }
         .onChange(of: Set(realtimeApplications.map(\.id))) { _, _ in
             updateStableOrder()
         }
-        .onDisappear {
-            trafficMonitor.setConnectionInspectionEnabled(false)
-        }
+        .background(ConnectionInspectionPresence(owner: trafficMonitor.connectionInspection))
     }
 
     private var autoHTTPSRecords: some View {
@@ -208,7 +205,7 @@ struct NetworkMonitorView: View {
                      packetCapture.state == .failed ? "失败" : "未启动")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                if packetCapture.state == .capturing {
+                if packetCapture.canRequestStop {
                     Button("停止") { packetCapture.stop() }
                         .buttonStyle(.borderless)
                 }

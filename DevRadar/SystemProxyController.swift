@@ -18,7 +18,7 @@ nonisolated struct NetworkProxyBackup: Codable {
 /// Explicit, temporary system-proxy switching for existing, already-running
 /// clients that honor macOS proxy settings. NOT a per-process network hook.
 /// Never updates SOCKS/PAC or bypass lists and never runs as root from a file.
-@Observable
+@MainActor @Observable
 final class SystemProxyController {
     enum State {
         case idle, updating, active, restoring, failed
@@ -30,13 +30,41 @@ final class SystemProxyController {
     private(set) var pendingRecovery = false
     private(set) var originalUpstream: String?
 
-    private static var backupURL: URL {
+    nonisolated private static var backupURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/DevRadar/system-proxy-backup.json")
     }
 
-    init() {
-        pendingRecovery = FileManager.default.fileExists(atPath: Self.backupURL.path)
+    nonisolated struct IO: Sendable {
+        let perform: @Sendable (@escaping @Sendable () -> Void) -> Void
+        let hasBackup: @Sendable () -> Bool
+        let readCurrent: @Sendable (String) throws -> NetworkProxyBackup
+        let readService: @Sendable (String, String) throws -> NetworkProxyBackup
+        let persist: @Sendable (NetworkProxyBackup) throws -> Void
+        let load: @Sendable () throws -> NetworkProxyBackup
+        let remove: @Sendable () throws -> Void
+        let setProxy: @Sendable (String, Int) throws -> Void
+        let restoreProxy: @Sendable (NetworkProxyBackup) throws -> Void
+
+        static var system: Self {
+            Self(perform: { DispatchQueue.global(qos: .userInitiated).async(execute: $0) },
+                 hasBackup: { FileManager.default.fileExists(atPath: SystemProxyController.backupURL.path) },
+                 readCurrent: { try SystemProxyController.readCurrent(devRadarAddress: $0) },
+                 readService: { try SystemProxyController.readService($0, devRadarAddress: $1) },
+                 persist: { try SystemProxyController.persist($0) },
+                 load: { try SystemProxyController.loadBackup() },
+                 remove: { try FileManager.default.removeItem(at: SystemProxyController.backupURL) },
+                 setProxy: { try SystemProxyController.setProxy(service: $0, port: $1) },
+                 restoreProxy: { try SystemProxyController.restoreProxy($0) })
+        }
+    }
+
+    private let io: IO
+    @ObservationIgnored private var restoreWaiters: [(Bool) -> Void] = []
+
+    init(io: IO = .system) {
+        self.io = io
+        pendingRecovery = io.hasBackup()
         if pendingRecovery {
             message = "检测到上次的临时系统代理记录。请先恢复原配置，不要开始新的系统代理会话。"
         }
@@ -49,8 +77,8 @@ final class SystemProxyController {
     /// read-only; no network configuration is modified.
     func inspectCurrentConnection(completion: @escaping (String?) -> Void) {
         guard !pendingRecovery else { completion(nil); return }
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let result = Result { try Self.readCurrent(devRadarAddress: "") }
+        io.perform { [weak self, io] in
+            let result = Result { try io.readCurrent("") }
             ApplicationRunLoop.perform { [weak self] in
                 guard let self else { completion(nil); return }
                 switch result {
@@ -90,9 +118,10 @@ final class SystemProxyController {
         }
         let expected = originalUpstream
         state = .updating
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        io.perform { [weak self, io] in
+            var recoveryRequired = false
             do {
-                let backup = try Self.readCurrent(devRadarAddress: devRadarAddress)
+                let backup = try io.readCurrent(devRadarAddress)
                 let currentURL = "http://\(backup.http.server):\(backup.http.port)"
                 guard backup.http.enabled && backup.https.enabled,
                       backup.http == backup.https,
@@ -102,17 +131,17 @@ final class SystemProxyController {
                 }
                 // Persist original settings before making any changes, so
                 // a failed partial update remains recoverable.
-                try Self.persist(backup)
-                ApplicationRunLoop.perform { [weak self] in self?.pendingRecovery = true }
+                try io.persist(backup)
+                recoveryRequired = true
                 let components = devRadarAddress.split(separator: ":")
                 guard components.count == 2, components[0] == "127.0.0.1",
                       let port = Int(components[1]), (1...65535).contains(port) else {
                     throw ProxyError.invalid("代理监听地址无效")
                 }
-                try Self.setProxy(service: backup.service, port: port)
+                try io.setProxy(backup.service, port)
                 // networksetup may return success while another proxy manager
                 // immediately changes the active service. Verify both entries.
-                let applied = try Self.readService(backup.service, devRadarAddress: devRadarAddress)
+                let applied = try io.readService(backup.service, devRadarAddress)
                 let expectedProxy = NetworkProxyEntry(
                     enabled: true, server: "127.0.0.1", port: port, authenticated: false
                 )
@@ -120,14 +149,20 @@ final class SystemProxyController {
                     throw ProxyError.invalid("系统代理未正确切换，请点击「恢复原系统代理」")
                 }
                 ApplicationRunLoop.perform { [weak self] in
+                    self?.pendingRecovery = true
                     self?.state = .active
                     self?.message = "已临时切换 \(backup.service) 的系统 HTTP/HTTPS 代理；其他遵循系统代理的应用也可能经过此端口。结束后必须恢复。"
+                    self?.resumeQueuedRestore()
                     completion(true)
                 }
             } catch {
+                // Persistence can fail after its atomic write (e.g. setting permissions).
+                let needsRecovery = recoveryRequired || io.hasBackup()
                 ApplicationRunLoop.perform { [weak self] in
+                    self?.pendingRecovery = needsRecovery
                     self?.state = .failed
                     self?.message = "切换失败：\(error.localizedDescription)。如已经修改了系统代理，请立即点击恢复。"
+                    self?.resumeQueuedRestore()
                     completion(false)
                 }
             }
@@ -137,13 +172,18 @@ final class SystemProxyController {
     /// Keeps the helper alive until restoration succeeds. Otherwise a network
     /// outage could be caused by stopping the proxy before reverting settings.
     func restore(completion: @escaping (Bool) -> Void) {
-        guard !isPending else { completion(false); return }
-        guard pendingRecovery else { state = .idle; completion(true); return }
+        restoreWaiters.append(completion)
+        resumeQueuedRestore()
+    }
+
+    private func resumeQueuedRestore() {
+        guard !restoreWaiters.isEmpty, !isPending else { return }
+        guard pendingRecovery else { finishRestore(true); return }
         state = .restoring
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        io.perform { [weak self, io] in
             do {
-                let backup = try Self.loadBackup()
-                let current = try Self.readService(backup.service, devRadarAddress: backup.devRadarAddress)
+                let backup = try io.load()
+                let current = try io.readService(backup.service, backup.devRadarAddress)
                 // A cancelled authorization may have left the system unchanged.
                 // In that case no second elevation prompt should be necessary.
                 if current.http != backup.http || current.https != backup.https {
@@ -161,29 +201,35 @@ final class SystemProxyController {
                           (current.https == backup.https || current.https == devRadarProxy) else {
                         throw ProxyError.invalid("系统代理已被其他程序修改。为避免覆盖新设置，请手动核对原代理并完成恢复")
                     }
-                    try Self.restoreProxy(backup)
+                    try io.restoreProxy(backup)
                 }
                 // Do not delete recovery evidence until BOTH settings are
                 // re-read and match the stored snapshot exactly.
-                let verified = try Self.readService(backup.service, devRadarAddress: backup.devRadarAddress)
+                let verified = try io.readService(backup.service, backup.devRadarAddress)
                 guard verified.http == backup.http, verified.https == backup.https else {
                     throw ProxyError.invalid("系统代理恢复命令已执行，但验证未通过；恢复记录已保留")
                 }
-                try FileManager.default.removeItem(at: Self.backupURL)
+                try io.remove()
                 ApplicationRunLoop.perform { [weak self] in
                     self?.pendingRecovery = false
                     self?.state = .idle
                     self?.message = "已恢复 \(backup.service) 原有的 HTTP/HTTPS 代理设置"
-                    completion(true)
+                    self?.finishRestore(true)
                 }
             } catch {
                 ApplicationRunLoop.perform { [weak self] in
                     self?.state = .failed
                     self?.message = "恢复失败：\(error.localizedDescription)。系统代理备份仍保留，请重试恢复。"
-                    completion(false)
+                    self?.finishRestore(false)
                 }
             }
         }
+    }
+
+    private func finishRestore(_ restored: Bool) {
+        let waiting = restoreWaiters
+        restoreWaiters.removeAll()
+        for complete in waiting { complete(restored) }
     }
 
     private enum ProxyError: LocalizedError {
@@ -194,13 +240,13 @@ final class SystemProxyController {
         }
     }
 
-    private static func output(_ executable: String, _ args: [String]) throws -> String {
+    nonisolated private static func output(_ executable: String, _ args: [String]) throws -> String {
         let result = try ProjectCommand.run(executable: executable, arguments: args, directory: "/",
             timeout: executable == "/usr/bin/osascript" ? 120 : 10).checked()
         return String(decoding: result, as: UTF8.self)
     }
 
-    private static func readCurrent(devRadarAddress: String) throws -> NetworkProxyBackup {
+    nonisolated private static func readCurrent(devRadarAddress: String) throws -> NetworkProxyBackup {
         let route = try output("/sbin/route", ["-n", "get", "default"])
         guard let interfaceLine = route.components(separatedBy: .newlines)
             .first(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("interface:") }),
@@ -226,7 +272,7 @@ final class SystemProxyController {
         return try readService(service, devRadarAddress: devRadarAddress)
     }
 
-    private static func readService(_ service: String, devRadarAddress: String) throws -> NetworkProxyBackup {
+    nonisolated private static func readService(_ service: String, devRadarAddress: String) throws -> NetworkProxyBackup {
         let pac = try output("/usr/sbin/networksetup", ["-getautoproxyurl", service])
         guard !pac.contains("Enabled: Yes") else {
             throw ProxyError.invalid("检测到自动代理配置（PAC），为避免破坏现有网络，不进行系统代理切换")
@@ -236,7 +282,7 @@ final class SystemProxyController {
         return NetworkProxyBackup(service: service, http: web, https: secure, devRadarAddress: devRadarAddress)
     }
 
-    private static func parseProxy(_ data: String) throws -> NetworkProxyEntry {
+    nonisolated private static func parseProxy(_ data: String) throws -> NetworkProxyEntry {
         let dict = Dictionary(uniqueKeysWithValues: data.components(separatedBy: .newlines)
             .compactMap { line -> (String, String)? in
                 guard let colon = line.firstIndex(of: ":") else { return nil }
@@ -253,7 +299,7 @@ final class SystemProxyController {
         )
     }
 
-    private static func persist(_ snapshot: NetworkProxyBackup) throws {
+    nonisolated private static func persist(_ snapshot: NetworkProxyBackup) throws {
         let url = backupURL
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
@@ -264,11 +310,11 @@ final class SystemProxyController {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
-    private static func loadBackup() throws -> NetworkProxyBackup {
+    nonisolated private static func loadBackup() throws -> NetworkProxyBackup {
         try JSONDecoder().decode(NetworkProxyBackup.self, from: Data(contentsOf: backupURL))
     }
 
-    private static func setProxy(service: String, port: Int) throws {
+    nonisolated private static func setProxy(service: String, port: Int) throws {
         let svc = shellQuote(service)
         let commands = [
             "/usr/sbin/networksetup -setwebproxy \(svc) 127.0.0.1 \(port)",
@@ -277,7 +323,7 @@ final class SystemProxyController {
         try runAdmin(commands)
     }
 
-    private static func restoreProxy(_ backup: NetworkProxyBackup) throws {
+    nonisolated private static func restoreProxy(_ backup: NetworkProxyBackup) throws {
         let svc = shellQuote(backup.service)
         func commands(_ entry: NetworkProxyEntry, isSecure: Bool) -> [String] {
             let operation = isSecure ? "securewebproxy" : "webproxy"
@@ -291,14 +337,14 @@ final class SystemProxyController {
         try runAdmin(commands(backup.http, isSecure: false) + commands(backup.https, isSecure: true))
     }
 
-    private static func runAdmin(_ commands: [String]) throws {
+    nonisolated private static func runAdmin(_ commands: [String]) throws {
         let shell = "set -e; " + commands.joined(separator: "; ")
         let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         _ = try output("/usr/bin/osascript", ["-e", "do shell script \"\(escaped)\" with administrator privileges"])
     }
 
-    private static func shellQuote(_ value: String) -> String {
+    nonisolated private static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }

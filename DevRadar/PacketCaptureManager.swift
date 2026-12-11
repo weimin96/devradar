@@ -14,7 +14,7 @@ enum PacketCaptureState: String {
     case failed
 }
 
-@Observable
+@MainActor @Observable
 final class PacketCaptureManager {
     var state = PacketCaptureState.idle
     var applicationName = ""
@@ -34,14 +34,19 @@ final class PacketCaptureManager {
     private var packetTextOffset: UInt64 = 0
     private var packetAccumulator = PacketLineAccumulator()
     private var capturePID: pid_t?
-    private var stopRequested = false
+    private var session = CaptureSessionControl()
+    private var startupTimedOut = false
+    private let child: CaptureChildOperations
     private var timer: Timer?
     private var beganAt: Date?
     private var lastReadAt = Date.distantPast
     private var readingPackets = false
     private let maximumDuration: TimeInterval = 600
 
-    init() {
+    init(child: CaptureChildOperations) { self.child = child }
+
+    convenience init() {
+        self.init(child: .system)
         // Finished capture sessions cannot be resumed after an app restart.
         let base = FileManager.default.temporaryDirectory
         let previous = (try? FileManager.default.contentsOfDirectory(
@@ -75,6 +80,10 @@ final class PacketCaptureManager {
 
     var isBusy: Bool {
         state == .authorizing || state == .starting || state == .capturing || state == .stopping
+    }
+
+    var canRequestStop: Bool {
+        isBusy && (!session.stopRequested || (capturePID != nil && !session.stopDelivered))
     }
 
     /// A prepared connection monitor has no privileged packet capture yet.
@@ -145,7 +154,8 @@ final class PacketCaptureManager {
         packetAccumulator.reset()
         packetTextOffset = 0
         lastError = nil
-        stopRequested = false
+        startupTimedOut = false
+        let generation = session.generation
         state = .authorizing
 
         do {
@@ -218,7 +228,7 @@ final class PacketCaptureManager {
                     let output = String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                     let errorText = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                     ApplicationRunLoop.perform { [weak self] in
-                        guard let self, self.directory == folder else { return }
+                        guard let self, self.session.generation == generation, self.directory == folder else { return }
                         let response = output.trimmingCharacters(in: .whitespacesAndNewlines)
                         let startParts = response.split(separator: ":", maxSplits: 2)
                         guard process.terminationStatus == 0,
@@ -233,21 +243,11 @@ final class PacketCaptureManager {
                             self.state = .failed
                             return
                         }
-                        self.capturePID = pid
-                        self.packetTextLog = URL(fileURLWithPath: String(startParts[2]))
-                        self.beganAt = Date()
-                        // An AppleScript exit code of 0 only means the shell
-                        // started a background job, NOT that tcpdump started.
-                        self.state = .starting
-                        self.timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-                            self?.refresh()
-                        }
-                        if let timer = self.timer { RunLoop.main.add(timer, forMode: .modalPanel) }
-                        if self.stopRequested { self.stop() } else { self.refresh() }
+                        self.didStartChild(pid, textLog: URL(fileURLWithPath: String(startParts[2])))
                     }
                 } catch {
                     ApplicationRunLoop.perform { [weak self] in
-                        guard let self else { return }
+                        guard let self, self.session.generation == generation else { return }
                         self.state = .failed
                         self.lastError = error.localizedDescription
                     }
@@ -259,25 +259,41 @@ final class PacketCaptureManager {
         }
     }
 
+    // Called after the authorization receipt is validated. Registration and
+    // observation precede all stop signals, including startup-timeout cleanup.
+    func didStartChild(_ pid: pid_t, textLog: URL) {
+        guard state == .authorizing || state == .stopping, capturePID == nil else { return }
+        capturePID = pid
+        packetTextLog = textLog
+        beganAt = child.now()
+        state = .starting
+        let generation = session.generation
+        timer = child.schedule { [weak self] in
+            guard let self, self.session.generation == generation else { return }
+            self.refresh()
+        }
+        if session.stopRequested { stop() } else { refresh() }
+    }
+
     func stop() {
         guard isBusy else { return }
-        stopRequested = true
-        guard let pid = capturePID else { return }
-        var executable = [CChar](repeating: 0, count: 4096)
-        guard proc_pidpath(pid, &executable, UInt32(executable.count)) > 0,
-              String(cString: executable) == "/usr/sbin/tcpdump" else {
+        session.requestStop()
+        state = .stopping
+        guard let pid = capturePID, !session.stopDelivered else { return }
+        switch child.interrupt(pid) {
+        case .noLongerOwned:
             timer?.invalidate()
             timer = nil
             capturePID = nil
-            state = captureFile() == nil ? .failed : .completed
-            lastError = "抓包进程已退出或身份已变化，未发送停止信号"
+            state = startupTimedOut || captureFile() == nil ? .failed : .completed
+            if !startupTimedOut { lastError = "抓包进程已退出或身份已变化，未发送停止信号" }
             readCapturedPackets()
-            return
-        }
-        if kill(pid, SIGINT) == 0 {
-            state = .stopping
-        } else {
-            lastError = "停止抓包失败：进程尚未降权或已退出"
+        case .sent:
+            session.didSendStop()
+        case .unconfirmed:
+            lastError = startupTimedOut
+                ? "启动超时且尚未确认停止，请重试停止抓包"
+                : "停止抓包失败：无法确认进程已停止，请重试"
         }
     }
 
@@ -324,25 +340,25 @@ final class PacketCaptureManager {
         if state == .starting, file != nil {
             state = .capturing
         }
-        if let pid = capturePID, kill(pid, 0) != 0, errno != EPERM {
+        if let pid = capturePID, child.exited(pid) {
+            capturePID = nil
             timer?.invalidate()
             timer = nil
-            state = file == nil ? .failed : .completed
-            if state == .failed {
+            state = startupTimedOut || file == nil ? .failed : .completed
+            if state == .failed && !startupTimedOut {
                 lastError = "抓包后台进程已退出，未生成 PCAPNG 文件。可能是 tcpdump / pktap 权限不足或启动参数不被支持。已停止启动，请勿把此状态当作没有网络流量。"
             }
             readCapturedPackets()
             return
         }
         if state == .starting, let beganAt,
-           Date().timeIntervalSince(beganAt) > 12 {
-            timer?.invalidate()
-            timer = nil
-            state = .failed
-            lastError = "管理员授权后 12 秒内仍未生成抓包文件。tcpdump 未能正常开始捕获，请检查授权和系统抓包权限。"
+           child.now().timeIntervalSince(beganAt) > 12 {
+            startupTimedOut = true
+            lastError = "管理员授权后 12 秒内未生成抓包文件，已请求停止"
+            stop()
             return
         }
-        if let beganAt, Date().timeIntervalSince(beganAt) >= maximumDuration, state == .capturing {
+        if let beganAt, child.now().timeIntervalSince(beganAt) >= maximumDuration, state == .capturing {
             stop()
         }
         if Date().timeIntervalSince(lastReadAt) >= 1 {
@@ -355,6 +371,7 @@ final class PacketCaptureManager {
         readingPackets = true
         lastReadAt = Date()
         let offset = packetTextOffset
+        let generation = session.generation
         DispatchQueue.global(qos: .utility).async { [weak self] in
             do {
                 let file = try FileHandle(forReadingFrom: source)
@@ -362,9 +379,8 @@ final class PacketCaptureManager {
                 try file.seek(toOffset: offset)
                 let data = try file.read(upToCount: 256 * 1024) ?? Data()
                 ApplicationRunLoop.perform { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.session.generation == generation, self.packetTextLog == source else { return }
                     self.readingPackets = false
-                    guard self.packetTextLog == source else { return }
                     self.packetTextOffset += UInt64(data.count)
                     self.packetAccumulator.ingest(data)
                     self.packetCount = self.packetAccumulator.count
@@ -377,8 +393,9 @@ final class PacketCaptureManager {
                 }
             } catch {
                 ApplicationRunLoop.perform { [weak self] in
-                    self?.readingPackets = false
-                    self?.lastError = error.localizedDescription
+                    guard let self, self.session.generation == generation, self.packetTextLog == source else { return }
+                    self.readingPackets = false
+                    self.lastError = error.localizedDescription
                 }
             }
         }
@@ -396,6 +413,8 @@ final class PacketCaptureManager {
 
     private func discardFinishedSession() {
         guard !isBusy else { return }
+        session.reset()
+        readingPackets = false
         timer?.invalidate()
         timer = nil
         capturePID = nil

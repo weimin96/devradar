@@ -5,7 +5,7 @@ import Observation
 
 /// Opt-in, bounded cleartext DNS capture. The temporary text log is readable
 /// only by the logged-in user; no packet payloads or headers are persisted.
-@Observable
+@MainActor @Observable
 final class DNSCaptureManager {
     enum State {
         case idle, authorizing, starting, capturing, stopping, completed, failed
@@ -21,7 +21,19 @@ final class DNSCaptureManager {
     private var startedAt: Date?
     private var timer: Timer?
     private var readPending = false
-    private var generation = UUID()
+    private var session = CaptureSessionControl()
+    private let operations: Operations
+
+    struct Operations {
+        let authorize: (String, @escaping @MainActor @Sendable (Result<(pid_t, URL), Error>) -> Void) -> Void
+        let child: CaptureChildOperations
+        @MainActor static var system: Self { Self(authorize: DNSCaptureManager.authorize, child: .system) }
+    }
+
+    init(operations: Operations) { self.operations = operations }
+    convenience init() { self.init(operations: .system) }
+
+    var waitingForStop: Bool { state == .stopping && (pid == nil || session.stopDelivered) }
 
     var running: Bool {
         state == .authorizing || state == .starting || state == .capturing || state == .stopping
@@ -39,9 +51,32 @@ final class DNSCaptureManager {
         parser.reset()
         error = nil
         state = .authorizing
-        let session = UUID()
-        generation = session
+        let generation = session.generation
+        operations.authorize(user) { [weak self] response in
+            guard let self, self.session.generation == generation,
+                  self.state == .authorizing || self.state == .stopping, self.pid == nil else { return }
+            switch response {
+            case .failure(let error):
+                self.state = .failed
+                self.error = error.localizedDescription
+            case .success(let (pid, logURL)):
+                self.pid = pid
+                self.logURL = logURL
+                self.startedAt = self.operations.child.now()
+                // Observe exit even if stop was requested before the receipt.
+                self.timer = self.operations.child.schedule { [weak self] in
+                    guard let self, self.session.generation == generation else { return }
+                    self.refresh()
+                }
+                if self.session.stopRequested { self.stop() } else { self.state = .capturing }
+                self.refresh()
+            }
+        }
+    }
 
+    private static func authorize(
+        _ user: String, completion: @escaping @MainActor @Sendable (Result<(pid_t, URL), Error>) -> Void
+    ) {
         // No user-controlled script is executed as root. tcpdump opens PKTAP
         // while privileged, then -Z drops back to the logged-in user.
         let args = [
@@ -71,7 +106,7 @@ final class DNSCaptureManager {
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         let script = "do shell script \"\(escaped)\" with administrator privileges"
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async {
             let task = Process()
             let stdout = Pipe()
             let stderr = Pipe()
@@ -85,68 +120,43 @@ final class DNSCaptureManager {
                 let output = String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let diagnostics = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                ApplicationRunLoop.perform { [weak self] in
-                    guard let self, self.generation == session else { return }
+                ApplicationRunLoop.perform {
                     let parts = output.split(separator: ":", maxSplits: 2)
                     guard task.terminationStatus == 0, parts.count == 3,
                           parts[0] == "STARTED", let pid = pid_t(parts[1]), pid > 0,
                           parts[2].hasPrefix("/private/tmp/DevRadarDNSLog.") ||
                           parts[2].hasPrefix("/tmp/DevRadarDNSLog.") else {
-                        self.state = .failed
-                        self.error = output.hasPrefix("FAILED:") ? String(output.dropFirst(7)) :
+                        let message = output.hasPrefix("FAILED:") ? String(output.dropFirst(7)) :
                             (diagnostics.isEmpty ? "管理员授权取消或 DNS 监听启动失败" : diagnostics)
+                        completion(.failure(NSError(domain: "DNSCapture", code: 1,
+                            userInfo: [NSLocalizedDescriptionKey: message])))
                         return
                     }
-                    self.pid = pid
-                    self.logURL = URL(fileURLWithPath: String(parts[2]))
-                    self.startedAt = Date()
-                    if self.state == .stopping {
-                        self.stop()
-                        return
-                    }
-                    self.state = .capturing
-                    self.timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-                        self?.refresh()
-                    }
-                    if let timer = self.timer { RunLoop.main.add(timer, forMode: .modalPanel) }
-                    self.refresh()
+                    completion(.success((pid, URL(fileURLWithPath: String(parts[2])))))
                 }
             } catch {
-                ApplicationRunLoop.perform { [weak self] in
-                    guard let self, self.generation == session else { return }
-                    self.state = .failed
-                    self.error = error.localizedDescription
-                }
+                ApplicationRunLoop.perform { completion(.failure(error)) }
             }
         }
     }
 
     func stop() {
-        // The authorization phase has no returned child PID yet. Invalidate
-        // its callback; after authorization completes, orphan cleanup below
-        // must still terminate the newly started tcpdump.
         guard running else { return }
-        if state == .authorizing {
-            state = .stopping
-            return
-        }
-        if state == .stopping && pid == nil { return }
-        guard let pid else { state = .failed; error = "监听进程未登记"; return }
-        var executable = [CChar](repeating: 0, count: 4096)
-        let count = proc_pidpath(pid, &executable, UInt32(executable.count))
-        guard count > 0, String(cString: executable) == "/usr/sbin/tcpdump" else {
+        session.requestStop()
+        state = .stopping
+        guard let pid, !session.stopDelivered else { return }
+        switch operations.child.interrupt(pid) {
+        case .sent:
+            session.didSendStop()
+        case .noLongerOwned:
             self.pid = nil
             timer?.invalidate()
             timer = nil
             state = .completed
             error = "DNS 监听进程已退出或身份已变化，未发送停止信号"
             readNewLines()
-            return
-        }
-        if kill(pid, SIGINT) == 0 {
-            state = .stopping
-        } else {
-            error = "无法停止 DNS 监听进程"
+        case .unconfirmed:
+            error = "无法确认 DNS 监听已停止，请重试"
         }
     }
 
@@ -161,14 +171,15 @@ final class DNSCaptureManager {
     private func refresh() {
         guard state == .starting || state == .capturing || state == .stopping else { return }
         readNewLines()
-        if let pid, kill(pid, 0) != 0 && errno != EPERM {
+        if let pid, operations.child.exited(pid) {
+            self.pid = nil
             state = .completed
             timer?.invalidate()
             timer = nil
             readNewLines()
             return
         }
-        if let startedAt, Date().timeIntervalSince(startedAt) >= 300 && state != .stopping {
+        if let startedAt, operations.child.now().timeIntervalSince(startedAt) >= 300 && state != .stopping {
             stop()
         }
     }
@@ -177,7 +188,7 @@ final class DNSCaptureManager {
         guard !readPending, let url = logURL else { return }
         readPending = true
         let currentOffset = offset
-        let session = generation
+        let generation = session.generation
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let result = Result { () throws -> Data in
                 let handle = try FileHandle(forReadingFrom: url)
@@ -186,7 +197,7 @@ final class DNSCaptureManager {
                 return try handle.read(upToCount: 128 * 1024) ?? Data()
             }
             ApplicationRunLoop.perform { [weak self] in
-                guard let self, self.generation == session else { return }
+                guard let self, self.session.generation == generation else { return }
                 self.readPending = false
                 switch result {
                 case .failure(let error):
@@ -208,6 +219,7 @@ final class DNSCaptureManager {
     }
 
     private func cleanup() {
+        session.reset()
         timer?.invalidate()
         timer = nil
         if let logURL { try? FileManager.default.removeItem(at: logURL) }

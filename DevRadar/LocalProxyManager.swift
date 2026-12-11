@@ -44,7 +44,24 @@ final class LocalProxyManager {
     var lastError: String?
     var connectivityResult: String?
     var httpsDecryptionEnabled = false
-    var systemProxy = SystemProxyController()
+    let systemProxy: SystemProxyController
+    private(set) var stopping = false
+    @ObservationIgnored private var stopWaiters: [(Bool) -> Void] = []
+    @ObservationIgnored private var stopOwnedHelper: (() -> Void)?
+    private var waitingForExit = false
+    private var exitUnconfirmed = false
+    private var helperExitedAwaitingRecovery = false
+    private var exitDeadline: Timer?
+    private let exitAcknowledgementTimeout: TimeInterval
+    private var generation = UUID()
+
+    init(systemProxy: SystemProxyController, exitAcknowledgementTimeout: TimeInterval = 5,
+         stopOwnedHelper: (() -> Void)? = nil) {
+        self.exitAcknowledgementTimeout = exitAcknowledgementTimeout
+        self.systemProxy = systemProxy
+        self.stopOwnedHelper = stopOwnedHelper
+    }
+    convenience init() { self.init(systemProxy: SystemProxyController()) }
     var selectedApplication: ApplicationTraffic?
 
     /// Proxy-side HTTP events currently do not carry verified process IDs.
@@ -55,11 +72,9 @@ final class LocalProxyManager {
     private var output: Pipe?
     private var startedAt: Date?
     private var timer: Timer?
-    private let outputLock = NSLock()
-    private var pendingBytes = Data()
 
-    var isBusy: Bool { state == .starting || state == .listening }
-    var isListening: Bool { state == .listening }
+    var isBusy: Bool { stopping || state == .starting || state == .listening }
+    var isListening: Bool { !stopping && !exitUnconfirmed && state == .listening }
     var retainedLimit: Int { 2000 }
 
     static var caDirectory: URL {
@@ -83,7 +98,7 @@ final class LocalProxyManager {
 
     func start(application: ApplicationTraffic) {
         guard !isBusy else { return }
-        guard !systemProxy.pendingRecovery else {
+        guard !systemProxy.isPending, !systemProxy.pendingRecovery else {
             state = .failed
             lastError = "检测到尚未恢复的系统代理配置。请先在抓包窗口点击「恢复系统代理」"
             return
@@ -93,7 +108,8 @@ final class LocalProxyManager {
             lastError = "找不到内置代理引擎，请重新构建并安装 DevRadar"
             return
         }
-        stop()
+        generation = UUID()
+        let session = generation
         applicationName = application.name // Only the user's original entry point.
         selectedApplication = application
         events = []
@@ -102,11 +118,10 @@ final class LocalProxyManager {
         proxyAddress = ""
         lastError = nil
         connectivityResult = nil
-        pendingBytes.removeAll()
         httpsDecryptionEnabled = UserDefaults.standard.bool(forKey: "proxyDecryptHTTPS")
         state = .starting
         systemProxy.inspectCurrentConnection { [weak self] upstream in
-            guard let self, self.state == .starting else { return }
+            guard let self, self.generation == session, !self.stopping, self.state == .starting else { return }
             self.startEngine(executable: executable, existingUpstream: upstream)
         }
     }
@@ -131,48 +146,34 @@ final class LocalProxyManager {
         process = task
         state = .starting
 
+        let session = generation
+        let linesBuffer = ProxyEventLineBuffer()
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard let self, !data.isEmpty else { return }
-            self.outputLock.lock()
-            self.pendingBytes.append(data)
-            var lines: [Data] = []
-            while let newline = self.pendingBytes.firstIndex(of: 10) {
-                lines.append(Data(self.pendingBytes.prefix(upTo: newline)))
-                self.pendingBytes.removeSubrange(...newline)
-            }
-            self.outputLock.unlock()
-            DispatchQueue.main.async { [weak self] in
-                for line in lines { self?.consume(line) }
+            guard !data.isEmpty else { return }
+            let lines = linesBuffer.consume(data)
+            ApplicationRunLoop.perform { [weak self] in
+                guard let self, self.generation == session, !self.stopping, self.process === task else { return }
+                for line in lines { self.consume(line) }
             }
         }
 
-        task.terminationHandler = { [weak self, weak task] _ in
-            DispatchQueue.main.async {
-                guard let self, self.process === task else { return }
-                self.timer?.invalidate()
-                self.timer = nil
+        task.terminationHandler = { [weak self] exited in
+            // AppKit enters modal mode while waiting for a quit reply.
+            ApplicationRunLoop.perform { [weak self] in
+                guard let self, self.process === exited else { return }
                 self.output?.fileHandleForReading.readabilityHandler = nil
                 self.output = nil
                 self.process = nil
-                if self.state == .starting {
-                    self.lastError = "本地代理未能启动，请检查端口或证书目录权限"
-                    self.state = .failed
-                } else {
-                    self.state = .stopped
-                }
-                if self.systemProxy.pendingRecovery && !self.systemProxy.isPending {
-                    self.systemProxy.restore { [weak self] succeeded in
-                        if !succeeded {
-                            self?.lastError = "抓包进程已退出，但系统代理恢复失败，请立即重试恢复"
-                        }
-                    }
-                }
+                self.ownedHelperDidExit()
             }
         }
 
         do {
             try task.run()
+            stopOwnedHelper = { [weak task] in
+                if let task, task.isRunning { task.terminate() }
+            }
             startedAt = Date()
             timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 guard let self, let startedAt = self.startedAt else { return }
@@ -188,30 +189,81 @@ final class LocalProxyManager {
     }
 
     func stop(completion: ((Bool) -> Void)? = nil) {
-        if systemProxy.pendingRecovery {
-            systemProxy.restore { [weak self] succeeded in
-                if succeeded {
-                    self?.stopEngine()
-                } else {
-                    self?.lastError = "系统代理尚未恢复，抓包引擎暂时保持运行；请点击恢复系统代理"
-                }
-                completion?(succeeded)
+        if let completion { stopWaiters.append(completion) }
+        guard !stopping else { return }
+        stopping = true
+        timer?.invalidate()
+        timer = nil
+        // Even before the backup is written an in-progress apply can change
+        // system routing. The controller joins apply/restore and verifies the journal.
+        systemProxy.restore { [weak self] restored in
+            guard let self else { return }
+            guard restored else {
+                self.lastError = self.stopOwnedHelper == nil
+                    ? "抓包进程已退出，系统代理尚未恢复；请重试恢复"
+                    : "系统代理尚未恢复，抓包引擎暂时保持运行；请重试恢复"
+                self.finishStop(false)
+                return
             }
-        } else {
-            stopEngine()
-            completion?(true)
+            guard let stopOwnedHelper = self.stopOwnedHelper else {
+                if self.state == .starting { self.state = .stopped }
+                self.finishStop(true)
+                return
+            }
+            self.waitingForExit = true
+            let timer = Timer.scheduledTimer(withTimeInterval: self.exitAcknowledgementTimeout, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.waitingForExit else { return }
+                    self.exitUnconfirmed = true
+                    self.lastError = "系统代理已恢复，但尚未确认抓包进程退出；请重试停止"
+                    self.finishStop(false)
+                }
+            }
+            self.exitDeadline = timer
+            RunLoop.main.add(timer, forMode: .modalPanel)
+            stopOwnedHelper()
         }
     }
 
-    func stopForQuit(completion: @escaping (Bool) -> Void) {
-        stop(completion: completion)
-    }
+    func stopForQuit(completion: @escaping (Bool) -> Void) { stop(completion: completion) }
 
-    private func stopEngine() {
+    // Only the matching Foundation Process termination handler acknowledges exit.
+    func ownedHelperDidExit() {
         timer?.invalidate()
         timer = nil
-        if let process, process.isRunning { process.terminate() }
-        else if state == .starting { state = .stopped }
+        stopOwnedHelper = nil
+        generation = UUID()
+        let expectedExit = waitingForExit || exitUnconfirmed
+        exitUnconfirmed = false
+        if expectedExit {
+            state = .stopped
+            lastError = nil
+            if waitingForExit { finishStop(true) }
+            return
+        }
+        let failedToStart = state == .starting
+        state = .failed
+        if systemProxy.isPending || systemProxy.pendingRecovery {
+            helperExitedAwaitingRecovery = true
+            lastError = "抓包进程已退出，正在等待恢复系统代理"
+            if !stopping { stop() }
+        } else {
+            lastError = failedToStart ? "本地代理未能启动，请检查端口或证书目录权限" : "本地代理进程已退出"
+        }
+    }
+
+    private func finishStop(_ stopped: Bool) {
+        exitDeadline?.invalidate()
+        exitDeadline = nil
+        waitingForExit = false
+        stopping = false
+        if stopped && helperExitedAwaitingRecovery {
+            lastError = "抓包进程意外退出，系统代理已确认无需再恢复"
+            helperExitedAwaitingRecovery = false
+        }
+        let callbacks = stopWaiters
+        stopWaiters.removeAll()
+        for complete in callbacks { complete(stopped) }
     }
 
     func clear() {
@@ -391,5 +443,23 @@ final class LocalProxyManager {
         } catch {
             lastError = "导出会话失败：\(error.localizedDescription)"
         }
+    }
+}
+
+/// Each stdout reader owns its partial frame, including during session turnover.
+nonisolated private final class ProxyEventLineBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = Data()
+
+    func consume(_ data: Data) -> [Data] {
+        lock.lock()
+        defer { lock.unlock() }
+        pending.append(data)
+        var lines: [Data] = []
+        while let newline = pending.firstIndex(of: 10) {
+            lines.append(Data(pending.prefix(upTo: newline)))
+            pending.removeSubrange(...newline)
+        }
+        return lines
     }
 }

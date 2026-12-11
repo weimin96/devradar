@@ -9,70 +9,84 @@ final class AppPortScanner {
     var isScanning = false
     var webServicePorts = Set<Int>()
 
-    private var timer: Timer?
-    private var webProbeIdentities: [Int: String] = [:]
-    private var webProbeLastAt: [Int: Date] = [:]
-    private let scanner = PortScanner()
+    typealias Discover = (@escaping ([PortInfo]) -> Void) -> Void
+    typealias Probe = ([Int], @escaping (Set<Int>) -> Void) -> Void
+    typealias Stop = (PortInfo, ProcessStopMode, @escaping (String?) -> Void) -> Void
+
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var webState = PortWebProbeState()
+    private let discover: Discover
+    private let probe: Probe
+    private let stopProcess: Stop
+
+    init(discover: @escaping Discover, probe: @escaping Probe, stop: @escaping Stop) {
+        self.discover = discover
+        self.probe = probe
+        self.stopProcess = stop
+    }
+
+    convenience init() {
+        let scanner = PortScanner()
+        self.init(discover: { completion in
+            let guiAppPIDs = Set(NSWorkspace.shared.runningApplications
+                .filter { $0.bundleIdentifier != nil }.map { Int($0.processIdentifier) })
+            DispatchQueue.global(qos: .userInitiated).async {
+                let results = scanner.fetchPorts(includeAll: true, excludingPIDs: guiAppPIDs)
+                DispatchQueue.main.async { completion(results) }
+            }
+        }, probe: Self.probeWebServices, stop: { port, mode, completion in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try scanner.stop(port, mode: mode)
+                    Thread.sleep(forTimeInterval: 0.25)
+                    DispatchQueue.main.async { completion(nil) }
+                } catch {
+                    let message = error.localizedDescription
+                    DispatchQueue.main.async { completion(message) }
+                }
+            }
+        })
+    }
 
     func startScanning() {
-        if timer != nil {
-            scan()
-            return
-        }
         scan()
+        guard timer == nil else { return }
+        let active = generation
         timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            self?.scan()
+            guard let self, self.generation == active else { return }
+            self.scan()
         }
     }
 
     func stopScanning() {
+        generation &+= 1
         timer?.invalidate()
         timer = nil
+        isScanning = false
     }
 
     func scan() {
         guard !isScanning else { return }
         isScanning = true
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-
-            var guiAppPIDs = Set<Int>()
-            DispatchQueue.main.sync {
-                guiAppPIDs = Set(
-                    NSWorkspace.shared.runningApplications
-                        .filter { $0.bundleIdentifier != nil }
-                        .map { Int($0.processIdentifier) }
-                )
-            }
-
-            let results = scanner.fetchPorts(includeAll: true, excludingPIDs: guiAppPIDs)
-            DispatchQueue.main.async {
-                self.ports = results
-                self.refreshWebServices(for: results)
-                self.isScanning = false
-            }
+        let active = generation
+        discover { [weak self] results in
+            guard let self, self.generation == active else { return }
+            self.ports = results
+            self.refreshWebServices(for: results)
+            self.isScanning = false
         }
     }
 
     func stop(port: PortInfo, mode: ProcessStopMode) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            do {
-                try scanner.stop(port, mode: mode)
-                Thread.sleep(forTimeInterval: 0.25)
-                DispatchQueue.main.async {
-                    self.lastError = nil
-                    self.scan()
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.lastError = error.localizedDescription
-                    self.scan()
-                }
-            }
+        let active = generation
+        stopProcess(port, mode) { [weak self] message in
+            guard let self, self.generation == active else { return }
+            self.lastError = message
+            self.scan()
         }
     }
+
     func preferredWebPort(for ports: [PortInfo]) -> Int? {
         let detected = ports.filter { webServicePorts.contains($0.port) }
         let candidates = detected.isEmpty ? ports : detected
@@ -86,39 +100,20 @@ final class AppPortScanner {
     }
 
     private func refreshWebServices(for ports: [PortInfo]) {
-        let developmentPorts = ports.filter(\.isDevelopmentService)
-        let currentPorts = Set(developmentPorts.map(\.port))
-        webServicePorts.formIntersection(currentPorts)
-        webProbeIdentities = webProbeIdentities.filter { currentPorts.contains($0.key) }
-        webProbeLastAt = webProbeLastAt.filter { currentPorts.contains($0.key) }
-
-        let now = Date()
-        let candidates = developmentPorts.filter { port in
-            let identity = "\(port.pid):\(port.processName):\(port.command ?? "")"
-            let identityChanged = webProbeIdentities[port.port] != identity
-            let probeExpired = now.timeIntervalSince(webProbeLastAt[port.port] ?? .distantPast) >= 30
-            guard identityChanged || probeExpired else { return false }
-            webProbeIdentities[port.port] = identity
-            webProbeLastAt[port.port] = now
-            if identityChanged {
-                webServicePorts.remove(port.port)
-            }
-            return true
+        let batch = webState.plan(ports, now: ProcessInfo.processInfo.systemUptime)
+        publishWebState()
+        guard let batch else { return }
+        let active = generation
+        probe(batch.ports) { [weak self] responsive in
+            guard let self, self.generation == active else { return }
+            self.webState.apply(responsive, to: batch)
+            self.publishWebState()
         }
+    }
 
-        guard !candidates.isEmpty else { return }
-        let identities = Dictionary(uniqueKeysWithValues: candidates.compactMap { port in
-            webProbeIdentities[port.port].map { (port.port, $0) }
-        })
-        Self.probeWebServices(candidates) { [weak self] responsivePorts in
-            guard let self else { return }
-            let stillCurrent = Set(self.ports.map(\.port))
-            let probedPorts = Set(identities.compactMap { port, identity in
-                stillCurrent.contains(port) && self.webProbeIdentities[port] == identity ? port : nil
-            })
-            self.webServicePorts.subtract(probedPorts)
-            self.webServicePorts.formUnion(responsivePorts.intersection(probedPorts))
-        }
+    private func publishWebState() {
+        let responsive = webState.responsivePorts
+        if responsive != webServicePorts { webServicePorts = responsive }
     }
 
     private func webScore(_ port: PortInfo) -> Int {
@@ -138,21 +133,23 @@ final class AppPortScanner {
         return score
     }
 
-    private static func probeWebServices(
-        _ ports: [PortInfo],
+    nonisolated static func probeWebServices(
+        _ ports: [Int],
         completion: @escaping (Set<Int>) -> Void
     ) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 1
         configuration.timeoutIntervalForResource = 1
         configuration.connectionProxyDictionary = [:]
-        let session = URLSession(configuration: configuration)
+        // The first HTTP response is sufficient, including a redirect. Never follow
+        // a local development server's Location header to another port or host.
+        let session = URLSession(configuration: configuration, delegate: LoopbackProbeDelegate(), delegateQueue: nil)
         let group = DispatchGroup()
         let lock = NSLock()
         var responsivePorts = Set<Int>()
 
-        for port in ports.prefix(48) {
-            guard let url = URL(string: "http://127.0.0.1:\(port.port)/") else { continue }
+        for port in ports {
+            guard let url = URL(string: "http://127.0.0.1:\(port)/") else { continue }
             var request = URLRequest(url: url)
             request.httpMethod = "HEAD"
             request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -160,7 +157,7 @@ final class AppPortScanner {
             session.dataTask(with: request) { _, response, _ in
                 if response is HTTPURLResponse {
                     lock.lock()
-                    responsivePorts.insert(port.port)
+                    responsivePorts.insert(port)
                     lock.unlock()
                 }
                 group.leave()
@@ -173,4 +170,13 @@ final class AppPortScanner {
         }
     }
 
+}
+
+private final class LoopbackProbeDelegate: NSObject, URLSessionTaskDelegate {
+    nonisolated func urlSession(_ session: URLSession, task: URLSessionTask,
+                                willPerformHTTPRedirection response: HTTPURLResponse,
+                                newRequest request: URLRequest,
+                                completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
 }

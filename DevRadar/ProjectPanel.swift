@@ -309,9 +309,9 @@ private struct ProjectRow: View {
         }).sorted()
     }
 
-    private var runningCount: Int {
+    private var activeTaskCount: Int {
         project.tasks.reduce(0) { count, task in
-            count + (manager.runs[task.id]?.active == true ? 1 : 0)
+            count + (manager.run(for: task, in: project)?.phase.isActive == true ? 1 : 0)
         }
     }
 
@@ -365,11 +365,11 @@ private struct ProjectRow: View {
                                 metaDot
                                 Text(verbatim: "\(ports.count) 个端口")
                             }
-                            if runningCount > 0 {
+                            if activeTaskCount > 0 {
                                 metaDot
                                 HStack(spacing: 4) {
                                     Circle().fill(Color.green).frame(width: 5, height: 5)
-                                    Text(verbatim: "\(runningCount) 运行中")
+                                    Text(verbatim: "\(activeTaskCount) 个活动任务")
                                         .foregroundStyle(Color.green)
                                 }
                             }
@@ -602,13 +602,13 @@ private struct ProjectTaskRow: View {
     var manager: ProjectManager
 
     private var run: ProjectRun? {
-        manager.runs[task.id]
+        manager.run(for: task, in: project)
     }
 
     var body: some View {
         HStack(spacing: 8) {
             Circle()
-                .fill(run?.active == true ? Color.green : Color.secondary.opacity(0.35))
+                .fill(run?.phase.isActive == true ? Color.green : Color.secondary.opacity(0.35))
                 .frame(width: 6, height: 6)
 
             VStack(alignment: .leading, spacing: 4) {
@@ -618,9 +618,9 @@ private struct ProjectTaskRow: View {
                         .lineLimit(1)
                         .help(task.name)
                     if let run {
-                        Text(run.active ? "运行中" : run.state)
+                        Text(run.phase.label)
                             .font(.system(size: 10))
-                            .foregroundStyle(run.active ? Color.green : Color.secondary)
+                            .foregroundStyle(run.phase.isActive ? Color.green : Color.secondary)
                             .lineLimit(1)
                     }
                 }
@@ -649,11 +649,11 @@ private struct ProjectTaskRow: View {
                     ProjectWindows.logs(run, projectName: project.name)
                 }
             }
-            if let run, run.active {
+            if let run, run.phase.isActive {
                 taskIconButton("stop.fill", label: "停止", tint: .red) {
                     run.stop()
                 }
-                .disabled(run.cancellation.isCancelled)
+                .disabled(!run.phase.canStop)
             } else {
                 taskIconButton("play.fill", label: "启动", tint: .accentColor) {
                     manager.start(task, in: project)

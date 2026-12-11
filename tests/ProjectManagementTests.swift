@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -46,6 +47,9 @@ struct ProjectManagementTests {
         try configuration(in: workspace)
         try synchronization(in: workspace)
         try execution(in: workspace)
+        try terminationBoundary(in: workspace)
+        try await projectScopedTasks(in: workspace)
+        try phaseTransitions()
         try await lifecycle(in: workspace)
         print("ProjectManagement: configuration, removal, Git synchronization and process lifecycle passed")
     }
@@ -69,6 +73,17 @@ struct ProjectManagementTests {
             _ = try project.workingDirectory(for: ProjectTask(command: "pwd", directory: "外部目录"))
         }
         try rejects("empty commands must be rejected") { _ = try project.workingDirectory(for: ProjectTask()) }
+        let before = try Data(contentsOf: store.url)
+        var ambiguous = project
+        ambiguous.tasks = [task, task]
+        try rejects("repeated task IDs inside the same project must not be saved") { try store.save([ambiguous]) }
+        try expect(try Data(contentsOf: store.url) == before, "invalid updates must preserve the original file")
+        for malformed in [[ambiguous], [project, project]] {
+            let input = try JSONEncoder().encode(malformed)
+            try input.write(to: store.url)
+            try rejects("ambiguous persisted identities must not be accepted") { _ = try store.load() }
+            try expect(try Data(contentsOf: store.url) == input, "identity errors must not trigger automatic repair")
+        }
         try Data("invalid json".utf8).write(to: store.url)
         try rejects("corrupt configuration must be reported") { _ = try store.load() }
         try expect(try Data(contentsOf: store.url) == Data("invalid json".utf8), "failed load does not overwrite configuration")
@@ -137,33 +152,146 @@ struct ProjectManagementTests {
     }
 
     @MainActor
+    static func terminationBoundary(in workspace: URL) throws {
+        let delegate = DevRadarAppDelegate()
+        var replies: [Bool] = []
+        func request(_ confirm: Bool) -> NSApplication.TerminateReply {
+            delegate.requestTermination(confirmStoppingWork: { confirm }, reply: { replies.append($0) })
+        }
+        func pump(until done: () -> Bool, seconds: TimeInterval = 5) {
+            let end = Date().addingTimeInterval(seconds)
+            while !done(), Date() < end {
+                _ = RunLoop.main.run(mode: .modalPanel, before: Date().addingTimeInterval(0.02))
+            }
+        }
+        try expect(request(true) == .terminateCancel, "do not terminate before application dependencies are wired")
+        let manager = ProjectManager(store: ProjectStore(url: workspace.appendingPathComponent("quit-projects.json")))
+        let unrelated = ProjectManager(store: ProjectStore(url: workspace.appendingPathComponent("other-projects.json")))
+        let task = ProjectTask(name: "退出夹具", command: "/bin/sleep 20")
+        let project = ManagedProject(name: "退出夹具", directory: workspace.path, tasks: [task])
+        manager.start(task, in: project)
+        unrelated.start(task, in: project)
+        defer {
+            manager.stopForQuit(); unrelated.stopForQuit()
+            pump(until: { !manager.hasActiveWork && !unrelated.hasActiveWork })
+        }
+        var networkReady = false, attempts: [(Bool) -> Void] = []
+        delegate.configureTermination(projects: manager, networkReady: { networkReady }) { attempts.append($0) }
+        try expect(request(false) == .terminateCancel && attempts.isEmpty && !manager.isQuitting,
+                   "canceling confirmation must leave projects and network alone")
+        try expect(request(true) == .terminateLater && attempts.count == 1, "accepted shutdown starts network cleanup")
+        try expect(request(true) == .terminateCancel && attempts.count == 1, "a second quit must not start another cleanup")
+        attempts[0](false)
+        try expect(replies.isEmpty, "a synchronous cleanup callback must not reply before AppKit enters its modal loop")
+        pump(until: { replies == [false] })
+        try expect(replies == [false] && !manager.isQuitting && manager.hasActiveWork, "failed cleanup cancels quit without stopping projects")
+        try expect(request(true) == .terminateLater && attempts.count == 2, "a failed shutdown is retryable")
+        attempts[0](true)
+        pump(until: { false }, seconds: 0.1)
+        try expect(!manager.isQuitting && replies == [false], "stale callback from the rejected attempt cannot stop the next one")
+        attempts[1](true)
+        pump(until: { manager.isQuitting && !manager.hasActiveWork })
+        try expect(manager.isQuitting && !manager.hasActiveWork && unrelated.hasActiveWork && replies == [false],
+                   "stop exactly the injected manager, but keep waiting for the network")
+        networkReady = true
+        pump(until: { replies.count == 2 })
+        try expect(replies == [false, true] && !unrelated.isQuitting, "successful modal shutdown replies exactly once when all work drains")
+        print("PASS: application quit injection, cancellation, save failure, stale completion, retry and readiness in AppKit modal mode")
+    }
+
+    @MainActor
+    static func projectScopedTasks(in workspace: URL) async throws {
+        let store = ProjectStore(url: workspace.appendingPathComponent("shared-task-ids.json"))
+        let a = ProjectTask(name: "任务 A", command: "/bin/sleep 20")
+        var b = a
+        b.name = "任务 B"; b.command = "/bin/sleep 21"
+        let dirA = workspace.appendingPathComponent("项目甲"), dirB = workspace.appendingPathComponent("项目乙")
+        for dir in [dirA, dirB] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        let first = ManagedProject(name: "甲", directory: dirA.path, tasks: [a])
+        let second = ManagedProject(name: "乙", directory: dirB.path, tasks: [b])
+        try store.save([first, second])
+        let manager = ProjectManager(store: store)
+        defer { manager.stopForQuit() }
+        try expect(!manager.loadFailed && manager.projects == [first, second], "load legacy cross-project repeated task UUIDs without rewriting them")
+        manager.start(a, in: first)
+        guard let one = manager.run(for: a, in: first) else { throw ProjectError.message("first run missing") }
+        manager.start(b, in: second)
+        guard let two = manager.run(for: b, in: second) else { throw ProjectError.message("second run missing") }
+        try expect(one.id != two.id && one.taskKey != two.taskKey && one.projectID == first.id && two.projectID == second.id,
+                   "rows in two different projects must never point to the same run even with repeated task UUIDs")
+        one.stop()
+        let end = Date().addingTimeInterval(5)
+        while one.phase.isActive && Date() < end { try await Task.sleep(nanoseconds: 20_000_000) }
+        try expect(!manager.isBusy(first) && manager.isBusy(second) && two.phase.canStop,
+                   "stopping project A leaves B active")
+        try expect(manager.remove(first) && manager.run(for: b, in: second)?.id == two.id, "removing A must keep B's run and logs")
+        manager.stopForQuit()
+        let stopEnd = Date().addingTimeInterval(5)
+        while manager.hasActiveWork && Date() < stopEnd { try await Task.sleep(nanoseconds: 20_000_000) }
+        try expect(!manager.hasActiveWork, "scoped test processes must finish")
+        print("PASS: repeated task IDs in separate projects have isolated launch, stop, and removal")
+    }
+
+    static func phaseTransitions() throws {
+        var phase = ProjectRunPhase.starting
+        try expect(phase.isActive && phase.canStop && phase.label == "启动中", "starting is active and cancellable")
+        phase.requestStop()
+        phase.didStart()
+        try expect(phase == .stopping && phase.isActive && !phase.canStop && phase.label == "停止中",
+                   "a late start must not undo a requested stop")
+        phase.finish(.stopped)
+        phase.requestStop()
+        phase.didStart()
+        phase.finish(.exited(0))
+        try expect(phase == .finished(.stopped) && !phase.isActive && !phase.canStop, "terminal state is immutable")
+        phase = .starting
+        phase.didStart()
+        try expect(phase == .running && phase.label == "运行中", "started callback makes the task running")
+        phase.finish(.exited(7))
+        try expect(phase.label == "失败，退出码 7", "unsuccessful exit code is preserved")
+        print("PASS: task phase transitions, stale callbacks and authoritative labels")
+    }
+
+    @MainActor
     static func lifecycle(in workspace: URL) async throws {
         let store = ProjectStore(url: workspace.appendingPathComponent("生命周期/projects.json"))
         let manager = ProjectManager(store: store)
         let task = ProjectTask(name: "持续运行", command: "/bin/sleep 30")
         let secondTask = ProjectTask(name: "独立运行", command: "/bin/sleep 31")
-        let project = ManagedProject(name: "任务生命周期", directory: workspace.path, tasks: [task, secondTask])
+        let fastTask = ProjectTask(name: "快速退出", command: "exit 7")
+        let project = ManagedProject(name: "任务生命周期", directory: workspace.path, tasks: [task, secondTask, fastTask])
         try manager.save(project)
         manager.start(task, in: project)
-        guard let run = manager.runs[task.id] else { throw ProjectError.message("run was not created") }
+        guard let run = manager.run(for: task, in: project) else { throw ProjectError.message("run was not created") }
+        try expect(run.phase == .starting, "the panel and log initially read starting from the same run")
+
         manager.start(task, in: project)
-        try expect(manager.runs[task.id]?.id == run.id, "duplicate launch retains the original run")
+        try expect(manager.run(for: task, in: project)?.id == run.id, "duplicate launch retains the original run")
         manager.start(secondTask, in: project)
-        guard let secondRun = manager.runs[secondTask.id] else { throw ProjectError.message("second run was not created") }
+        guard let secondRun = manager.run(for: secondTask, in: project) else { throw ProjectError.message("second run was not created") }
         defer { manager.stopForQuit() }
-        try expect(secondRun.id != run.id && run.active && secondRun.active, "multiple tasks in the same project run independently")
+        try expect(secondRun.id != run.id && run.phase.isActive && secondRun.phase.isActive, "multiple tasks in the same project run independently")
         run.stop()
+        try expect(run.phase == .stopping && manager.hasActiveWork, "a stop request remains active until the process finishes")
         let stopDeadline = Date().addingTimeInterval(5)
-        while run.active && Date() < stopDeadline { try await Task.sleep(nanoseconds: 20_000_000) }
-        try expect(!run.active && run.state == "已停止" && secondRun.active && !secondRun.cancellation.isCancelled,
+        while run.phase.isActive && Date() < stopDeadline { try await Task.sleep(nanoseconds: 20_000_000) }
+        try expect(!run.phase.isActive && run.phase == .finished(.stopped) && secondRun.phase.isActive && secondRun.phase.canStop,
                    "stopping one task leaves the other task running")
+        manager.start(fastTask, in: project)
+        guard let fastRun = manager.run(for: fastTask, in: project) else { throw ProjectError.message("quick run was not created") }
+        let fastDeadline = Date().addingTimeInterval(5)
+        while fastRun.phase.isActive && Date() < fastDeadline { try await Task.sleep(nanoseconds: 20_000_000) }
+        fastRun.stop()
+        try expect(fastRun.phase == .finished(.exited(7)), "a late stop preserves an actual nonzero exit")
         try rejects("running project cannot be edited") { try manager.save(project) }
         manager.stopForQuit()
         let deadline = Date().addingTimeInterval(5)
         while manager.hasActiveWork && Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
-        try expect(!manager.hasActiveWork && run.state == "已停止" && secondRun.state == "已停止", "quit cancels queued or running work and converges")
+        try expect(!manager.hasActiveWork && run.phase == .finished(.stopped) && secondRun.phase == .finished(.stopped), "quit cancels queued or running work and converges")
+        run.stop()
+        try expect(!run.phase.isActive && run.phase == .finished(.stopped), "late stop must not replace an already completed outcome")
         manager.start(task, in: project)
-        try expect(manager.runs[task.id]?.id == run.id, "quitting prevents new runs")
+        try expect(manager.run(for: task, in: project)?.id == run.id, "quitting prevents new runs")
         let log = ProjectLog()
         log.append(Data(repeating: 65, count: 150_000))
         try expect(log.text.hasPrefix("仅保留最近") && log.text.count < 132_000, "display log retention is bounded")

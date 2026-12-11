@@ -208,7 +208,7 @@ private struct CaptureInspectorView: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(packetCapture.selectedPIDs.isEmpty)
                     }
-                    if packetCapture.state == .capturing {
+                    if packetCapture.canRequestStop {
                         Button("停止抓包", role: .destructive) { packetCapture.stop() }
                     }
                     if packetCapture.state == .completed {

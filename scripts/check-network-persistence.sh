@@ -11,6 +11,7 @@ swiftc -parse-as-library \
     "$project_root/DevRadar/HTTPSConnectionReader.swift" \
     "$project_root/DevRadar/HTTPSConnectionTracker.swift" \
     "$project_root/DevRadar/AutomaticHTTPSEvidenceModels.swift" \
+    "$project_root/DevRadar/AutomaticHTTPSRecordArchive.swift" \
     "$project_root/DevRadar/AutomaticHTTPSEvidence.swift" \
     "$project_root/tests/NetworkPersistenceTests.swift" \
     -o "$checks_directory/persistence-checks"

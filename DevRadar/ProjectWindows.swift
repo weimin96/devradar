@@ -4,7 +4,7 @@ import SwiftUI
 
 enum ProjectWindows {
     private static var editor: NSWindow?
-    private static var logWindows: [UUID: NSWindow] = [:]
+    private static var logWindows: [ProjectTaskKey: NSWindow] = [:]
 
     static func collect(port: PortInfo, manager: ProjectManager) {
         if let editor, editor.isVisible {
@@ -44,15 +44,15 @@ enum ProjectWindows {
     }
 
     static func logs(_ run: ProjectRun, projectName: String) {
-        let window = logWindows[run.task.id] ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 480),
+        let window = logWindows[run.taskKey] ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 480),
             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.title = "DevRadar · \(projectName) · \(run.task.name)"
         window.contentView = NSHostingView(rootView: ProjectLogView(run: run))
         window.tabbingMode = .disallowed
         window.minSize = NSSize(width: 440, height: 280)
         window.isReleasedWhenClosed = false
-        if logWindows[run.task.id] == nil { window.center() }
-        logWindows[run.task.id] = window
+        if logWindows[run.taskKey] == nil { window.center() }
+        logWindows[run.taskKey] = window
         window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
     }
 }
@@ -138,9 +138,9 @@ private struct ProjectLogView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(run.task.name).font(.headline)
-                Text(run.state).foregroundStyle(.secondary)
+                Text(run.phase.label).foregroundStyle(.secondary)
                 Spacer()
-                if run.active { Button("停止") { run.stop() }.disabled(run.cancellation.isCancelled) }
+                if run.phase.isActive { Button("停止") { run.stop() }.disabled(!run.phase.canStop) }
             }
             Text(run.task.command).font(.system(.body, design: .monospaced)).textSelection(.enabled)
             ScrollView([.horizontal, .vertical]) {

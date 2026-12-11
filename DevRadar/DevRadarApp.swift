@@ -30,8 +30,8 @@ private enum LegacyPScanMigration {
 
 @main
 struct DevRadarApp: App {
-    @NSApplicationDelegateAdaptor(ProjectAppDelegate.self) private var projectLifecycle
-    @State private var projects = ProjectManager.shared
+    @NSApplicationDelegateAdaptor(DevRadarAppDelegate.self) private var lifecycle
+    @State private var projects: ProjectManager
     @State private var scanner: AppPortScanner
     @State private var trafficMonitor: NetworkTrafficMonitor
     @State private var packetCapture: PacketCaptureManager
@@ -42,6 +42,8 @@ struct DevRadarApp: App {
 
     init() {
         LegacyPScanMigration.runIfNeeded()
+        let projects = ProjectManager()
+        _projects = State(initialValue: projects)
         let scanner = AppPortScanner()
         let trafficMonitor = NetworkTrafficMonitor()
         let packetCapture = PacketCaptureManager()
@@ -50,8 +52,9 @@ struct DevRadarApp: App {
         _localProxy = State(initialValue: localProxy)
         _scanner = State(initialValue: scanner)
         _trafficMonitor = State(initialValue: trafficMonitor)
-        projectLifecycle.networkQuitReady = { !packetCapture.isBusy && !DNSDiagnosticsWindow.isCapturing }
-        projectLifecycle.prepareNetworkQuit = { completion in
+        lifecycle.configureTermination(projects: projects, networkReady: {
+            !packetCapture.isBusy && !DNSDiagnosticsWindow.isCapturing
+        }) { completion in
             localProxy.stopForQuit { restored in
                 guard restored else {
                     CaptureInspectorWindow.open(mode: .proxy, localProxy: localProxy,

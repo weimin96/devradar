@@ -3,11 +3,6 @@ import Foundation
 import Observation
 import UserNotifications
 
-private struct ConnectionSnapshot {
-    let count: Int
-    let endpoints: [RemoteEndpoint]
-}
-
 private struct ProcessOrigin {
     let command: String?
     let launchSourceName: String?
@@ -34,6 +29,12 @@ final class NetworkTrafficMonitor {
     let automaticHTTPSEvidence = AutomaticHTTPSEvidenceManager()
 
     private let sampleInterval = 2
+    // All primary readers, including after a failed quit/restart, serialize
+    // enrichment and per-PID counters on this one queue.
+    private let sampleQueue = DispatchQueue(label: "devradar.network.nettop", qos: .utility)
+    private var historyPublication = UUID()
+    private var sampleClearCutoff: TimeInterval = 0 // sampleQueue only
+    private var analysisClearCutoff: TimeInterval = 0 // main thread only
     private let activityRetention: TimeInterval = 300
     private let historyStore = NetworkTrafficHistoryStore()
     private let historyQueue = DispatchQueue(label: "devradar.network.history", qos: .utility)
@@ -53,17 +54,16 @@ final class NetworkTrafficMonitor {
     private var resolvedProcessOriginPIDs = Set<Int>()
     private var cumulativeByPID: [Int: (download: UInt64, upload: UInt64)] = [:]
     private var cumulativeByApplicationID: [String: (download: UInt64, upload: UInt64)] = [:]
-    private var connectionsByPID: [Int: ConnectionSnapshot] = [:]
-    private var lastConnectionInspectionAt: Date?
+    let connectionInspection = ConnectionInspectionOwner()
     private var processNamesByPID: [Int: String] = [:]
     private var lastActiveAtByPID: [Int: Date] = [:]
     private var frameNumber = 0
-    private var inspectConnections = false
     private var lastHistoryRefreshAt = Date.distantPast
     private var highUploadFramesByApplicationID: [String: Int] = [:]
     private var lastNetworkAlertAtByApplicationID: [String: Date] = [:]
 
     init() {
+        connectionInspection.didInvalidate = { [weak self] in self?.clearPublishedConnections() }
         refreshHistorySnapshots()
     }
 
@@ -72,9 +72,10 @@ final class NetworkTrafficMonitor {
 
         let session = UUID()
         generation = session
-        let reader = NettopTrafficReader(interval: sampleInterval)
-        reader.onFrame = { [weak self] lines in
-            self?.handleFrame(lines, session: session)
+        connectionInspection.beginSession(session)
+        let reader = NettopTrafficReader(interval: sampleInterval, queue: sampleQueue)
+        reader.onFrame = { [weak self] frame in
+            self?.handleFrame(frame, session: session)
         }
         reader.onFailure = { [weak self] message in
             DispatchQueue.main.async {
@@ -84,7 +85,7 @@ final class NetworkTrafficMonitor {
             }
         }
         let externalReader = NettopTrafficReader(interval: sampleInterval, externalOnly: true)
-        externalReader.onFrame = { [weak self] lines in self?.handleExternalFrame(lines, session: session) }
+        externalReader.onFrame = { [weak self] frame in self?.handleExternalFrame(frame, session: session) }
         externalReader.onFailure = { [weak self] message in
             DispatchQueue.main.async {
                 guard let self, self.generation == session else { return }
@@ -102,18 +103,21 @@ final class NetworkTrafficMonitor {
 
     func stop(completion: @escaping (Bool) -> Void) {
         generation = UUID()
+        connectionInspection.beginSession(nil)
         reader?.stop()
         reader = nil
         externalReader?.stop()
         externalReader = nil
         isRunning = false
         highUploadFramesByApplicationID.removeAll(keepingCapacity: true)
-        automaticHTTPSEvidence.stopAll()
+        let evidenceSaved = automaticHTTPSEvidence.stopAll()
         historyQueue.async { [self] in
             let result = Result { try self.historyStore.flush() }
             ApplicationRunLoop.perform {
                 switch result {
-                case .success: completion(true)
+                case .success:
+                    if !evidenceSaved { self.lastError = self.automaticHTTPSEvidence.lastError }
+                    completion(evidenceSaved)
                 case .failure(let error):
                     self.historyError = "网络记录保存失败：\(error.localizedDescription)"
                     self.lastError = self.historyError
@@ -130,16 +134,28 @@ final class NetworkTrafficMonitor {
             return
         }
         isClearingHistory = true
+        historyPublication = UUID()
         historyQueue.async { [self] in
             let result = Result { try self.historyStore.clear() }
             DispatchQueue.main.async {
-                self.isClearingHistory = false
                 switch result {
                 case .success:
-                    self.historyError = nil
-                    self.lastError = self.uploadMonitoringError ?? self.historyError ?? self.automaticHTTPSEvidence.lastError
-                    self.resetTrafficHistory()
+                    // A worker may still be enriching a frame. Reset on its
+                    // queue and only reopen writes after the matching UI reset.
+                    self.sampleQueue.async { [self] in
+                        let cutoff = ProcessInfo.processInfo.systemUptime
+                        self.sampleClearCutoff = cutoff
+                        self.cumulativeByPID.removeAll(keepingCapacity: true)
+                        DispatchQueue.main.async {
+                            self.analysisClearCutoff = cutoff
+                            self.historyError = nil
+                            self.lastError = self.uploadMonitoringError ?? self.automaticHTTPSEvidence.lastError
+                            self.resetTrafficHistory()
+                            self.isClearingHistory = false
+                        }
+                    }
                 case .failure(let error):
+                    self.isClearingHistory = false
                     self.historyError = "网络记录清空失败：\(error.localizedDescription)"
                     self.lastError = self.historyError
                 }
@@ -149,7 +165,6 @@ final class NetworkTrafficMonitor {
 
     private func resetTrafficHistory() {
         uploadAnalysis.removeAll()
-        cumulativeByPID.removeAll(keepingCapacity: true)
         cumulativeByApplicationID.removeAll(keepingCapacity: true)
 
         processes = processes.map { process in
@@ -175,7 +190,7 @@ final class NetworkTrafficMonitor {
         }
 
         var resetApplicationTotals: [String: (download: UInt64, upload: UInt64)] = [:]
-        applications = Self.aggregateApplications(processes, cumulativeTotals: &resetApplicationTotals)
+        applications = ApplicationTrafficProjection.aggregate(processes, cumulativeTotals: &resetApplicationTotals)
         cumulativeByApplicationID = resetApplicationTotals
         refreshHistorySnapshots()
         lastHistoryRefreshAt = Date()
@@ -185,11 +200,15 @@ final class NetworkTrafficMonitor {
         processes.first { $0.pid == pid }
     }
 
-    func setConnectionInspectionEnabled(_ enabled: Bool) {
-        inspectConnections = enabled
-        if !enabled {
-            connectionsByPID.removeAll(keepingCapacity: true)
-            lastConnectionInspectionAt = nil
+    private func clearPublishedConnections() {
+        analysisInspectedAt = nil
+        for index in processes.indices where processes[index].connectionCount != 0 || !processes[index].remoteEndpoints.isEmpty {
+            processes[index].connectionCount = 0
+            processes[index].remoteEndpoints = []
+        }
+        for index in applications.indices where applications[index].connectionCount != 0 || !applications[index].remoteEndpoints.isEmpty {
+            applications[index].connectionCount = 0
+            applications[index].remoteEndpoints = []
         }
     }
 
@@ -209,10 +228,10 @@ final class NetworkTrafficMonitor {
         }
     }
 
-    private func handleExternalFrame(_ lines: [String], session: UUID) {
+    private func handleExternalFrame(_ frame: NettopFrame, session: UUID) {
         let externalUploadRates: [Int: Int]
         do {
-            externalUploadRates = try NettopUploadRates.parse(lines, interval: sampleInterval)
+            externalUploadRates = try NettopUploadRates.parse(frame.lines, interval: sampleInterval)
         } catch {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == session else { return }
@@ -223,9 +242,10 @@ final class NetworkTrafficMonitor {
             return
         }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.generation == session, self.isRunning else { return }
+            guard let self, self.generation == session, self.isRunning, !self.isClearingHistory,
+                  frame.isAfterClear(self.analysisClearCutoff) else { return }
             self.uploadMonitoringError = nil
-            let now = Date()
+            let now = frame.observedAt
             let activeIDs = Set(self.applications.map(\.id))
             self.uploadAnalysis = self.uploadAnalysis.filter { id, buffer in
                 activeIDs.contains(id) ||
@@ -268,11 +288,13 @@ final class NetworkTrafficMonitor {
         }
     }
 
-    private func handleFrame(_ lines: [String], session: UUID) {
+    private func handleFrame(_ frame: NettopFrame, session: UUID) {
+        // A frame fully received before clear can still be waiting for its debounce timer.
+        guard frame.isAfterClear(sampleClearCutoff) else { return }
         var ratesByPID: [Int: (name: String, download: Int, upload: Int, downloadDelta: Int, uploadDelta: Int)] = [:]
 
-        for line in lines {
-            guard let sample = parse(line) else { continue }
+        for line in frame.lines {
+            guard let sample = NettopProcessRow.parse(line, interval: sampleInterval) else { continue }
             let existing = ratesByPID[sample.pid]
             ratesByPID[sample.pid] = (
                 sample.name,
@@ -323,16 +345,11 @@ final class NetworkTrafficMonitor {
                 processNamesByPID[pid] = URL(fileURLWithPath: path).lastPathComponent
             }
         }
-        if inspectConnections, (frameNumber == 1 || frameNumber % 3 == 0) {
-            let connectionSnapshot = Self.connectionSnapshotsForAllProcesses()
-            connectionsByPID = connectionSnapshot.snapshots
-            lastConnectionInspectionAt = now
-            for (pid, name) in connectionSnapshot.processNames {
-                if processNamesByPID[pid] == nil {
-                    processNamesByPID[pid] = name
-                }
-                lastActiveAtByPID[pid] = now
-            }
+        let inspection = connectionInspection.frame(session: session, number: frameNumber, at: now,
+            read: Self.connectionSnapshotsForAllProcesses)
+        for (pid, name) in inspection.discovered {
+            if processNamesByPID[pid] == nil { processNamesByPID[pid] = name }
+            lastActiveAtByPID[pid] = now
         }
 
         lastActiveAtByPID = lastActiveAtByPID.filter { _, date in
@@ -346,7 +363,6 @@ final class NetworkTrafficMonitor {
         resolvedExecutablePIDs.formIntersection(retainedPIDs)
         processOriginCache = processOriginCache.filter { retainedPIDs.contains($0.key) }
         resolvedProcessOriginPIDs.formIntersection(retainedPIDs)
-        connectionsByPID = connectionsByPID.filter { retainedPIDs.contains($0.key) }
 
         let active = retainedPIDs.map { pid in
             let rate = ratesByPID[pid]
@@ -411,26 +427,33 @@ final class NetworkTrafficMonitor {
                 launchSourceName: origin?.launchSourceName,
                 launchSourceBundlePath: origin?.launchSourceBundlePath,
                 launchSourceBundleIdentifier: origin?.launchSourceBundleIdentifier,
-                connectionCount: connectionsByPID[pid]?.count ?? 0,
-                remoteEndpoints: connectionsByPID[pid]?.endpoints ?? []
+                connectionCount: 0, remoteEndpoints: []
             )
         }
 
-        // The socket inspection runs less frequently than nettop; carry the
-        // actual socket observation time and never call an old snapshot new.
-        let inspectedAt = inspectConnections ? lastConnectionInspectionAt : nil
         DispatchQueue.main.async { [weak self] in
             guard let self, self.generation == session else { return }
-            self.processes = snapshots
+            // Last-close can race both lsof itself and this queued UI update.
+            let sample = self.connectionInspection.accepted(inspection.sample)
+            let processes = snapshots.map { process in
+                guard let socket = sample?.byPID[process.pid] else { return process }
+                var enriched = process
+                enriched.connectionCount = socket.count
+                enriched.remoteEndpoints = socket.endpoints
+                return enriched
+            }
+            self.processes = processes
             var applicationTotals = self.cumulativeByApplicationID
-            self.applications = Self.aggregateApplications(snapshots, cumulativeTotals: &applicationTotals)
-            self.analysisInspectedAt = inspectedAt
+            self.applications = ApplicationTrafficProjection.aggregate(processes, cumulativeTotals: &applicationTotals)
+            self.analysisInspectedAt = sample?.capturedAt
             self.cumulativeByApplicationID = applicationTotals
             if !self.isClearingHistory {
                 let applications = self.applications
+                let publication = self.historyPublication
                 self.historyQueue.async { [self] in
-                    let result = Result { try self.historyStore.record(applications: applications) }
+                    let result = Result { try self.historyStore.record(applications: applications, observedAt: frame.observedAt) }
                     DispatchQueue.main.async {
+                        guard self.historyPublication == publication, self.generation == session else { return }
                         switch result {
                         case .success: self.historyError = nil
                         case .failure(let error): self.historyError = "网络记录保存失败：\(error.localizedDescription)"
@@ -440,7 +463,7 @@ final class NetworkTrafficMonitor {
                 }
             }
             let now = Date()
-            if now.timeIntervalSince(self.lastHistoryRefreshAt) >= 10 {
+            if !self.isClearingHistory && now.timeIntervalSince(self.lastHistoryRefreshAt) >= 10 {
                 self.refreshHistorySnapshots()
                 self.lastHistoryRefreshAt = now
             }
@@ -530,12 +553,15 @@ final class NetworkTrafficMonitor {
     }
 
     private func refreshHistorySnapshots() {
+        let publication = historyPublication
         historyQueue.async { [self] in
-            let oneDay = historyStore.snapshot(days: 1)
-            let threeDays = historyStore.snapshot(days: 3)
-            let sevenDays = historyStore.snapshot(days: 7)
+            let asOf = Date()
+            let oneDay = historyStore.snapshot(days: 1, asOf: asOf)
+            let threeDays = historyStore.snapshot(days: 3, asOf: asOf)
+            let sevenDays = historyStore.snapshot(days: 7, asOf: asOf)
             let loadError = historyStore.loadError.map { "网络记录读取失败：\($0.localizedDescription)" }
             DispatchQueue.main.async {
+                guard self.historyPublication == publication, !self.isClearingHistory else { return }
                 self.history1DayApplications = oneDay.applications
                 self.history3DayApplications = threeDays.applications
                 self.history7DayApplications = sevenDays.applications
@@ -544,107 +570,6 @@ final class NetworkTrafficMonitor {
                 self.history7DayTotals = sevenDays.totals
                 if let loadError { self.historyError = loadError; self.lastError = loadError }
             }
-        }
-    }
-
-    private static func aggregateApplications(
-        _ processes: [ProcessTraffic],
-        cumulativeTotals: inout [String: (download: UInt64, upload: UInt64)]
-    ) -> [ApplicationTraffic] {
-        struct ApplicationKey: Hashable {
-            let id: String
-            let name: String
-            let bundlePath: String?
-            let bundleIdentifier: String?
-            let launchSourceName: String?
-        }
-
-        let grouped = Dictionary(grouping: processes) { process -> ApplicationKey in
-            let executableURL = process.executablePath.map(URL.init(fileURLWithPath:))
-                ?? NSRunningApplication(processIdentifier: pid_t(process.pid))?.executableURL
-            if let executableURL,
-               let appURL = outermostApplicationURL(for: executableURL) {
-                let bundle = Bundle(url: appURL)
-                let displayName = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-                    ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
-                    ?? appURL.deletingPathExtension().lastPathComponent
-                return ApplicationKey(
-                    id: "app:\(appURL.path)",
-                    name: displayName,
-                    bundlePath: appURL.path,
-                    bundleIdentifier: bundle?.bundleIdentifier,
-                    launchSourceName: nil
-                )
-            }
-
-            let projectName = process.projectName
-            let displayName: String
-            if let projectName, !projectName.isEmpty {
-                displayName = "\(process.processName) · \(projectName)"
-            } else if let launchSourceName = process.launchSourceName, !launchSourceName.isEmpty {
-                displayName = "\(process.processName) · \(launchSourceName)"
-            } else {
-                displayName = process.processName
-            }
-
-            let groupingID = [
-                process.processName.lowercased(),
-                process.projectDirectory ?? "",
-                process.launchSourceBundlePath ?? process.launchSourceName ?? "",
-            ].joined(separator: "|")
-            return ApplicationKey(
-                id: "process:\(groupingID)",
-                name: displayName,
-                bundlePath: process.launchSourceBundlePath,
-                bundleIdentifier: process.launchSourceBundleIdentifier,
-                launchSourceName: process.launchSourceName
-            )
-        }
-
-        return grouped.map { key, items in
-            let deltaDownload = items.reduce(UInt64.zero) { $0 + $1.downloadedDeltaBytes }
-            let deltaUpload = items.reduce(UInt64.zero) { $0 + $1.uploadedDeltaBytes }
-            let previous = cumulativeTotals[key.id] ?? (0, 0)
-            let cumulative = (
-                download: previous.download + deltaDownload,
-                upload: previous.upload + deltaUpload
-            )
-            cumulativeTotals[key.id] = cumulative
-
-            return ApplicationTraffic(
-                id: key.id,
-                name: key.name,
-                bundlePath: key.bundlePath,
-                bundleIdentifier: key.bundleIdentifier,
-                launchSourceName: key.launchSourceName,
-                processNames: Array(Set(items.map(\.processName))).sorted(),
-                pids: items.map(\.pid).sorted(),
-                downloadBytesPerSecond: items.reduce(0) { $0 + $1.downloadBytesPerSecond },
-                uploadBytesPerSecond: items.reduce(0) { $0 + $1.uploadBytesPerSecond },
-                downloadedBytes: cumulative.download,
-                uploadedBytes: cumulative.upload,
-                projectDirectories: Array(Set(items.compactMap(\.projectDirectory))).sorted(),
-                workingDirectories: Array(Set(items.compactMap(\.directory))).sorted(),
-                connectionCount: items.reduce(0) { $0 + $1.connectionCount },
-                remoteEndpoints: Array(Set(items.flatMap(\.remoteEndpoints))).sorted { lhs, rhs in
-                    if lhs.isLocal != rhs.isLocal { return !lhs.isLocal }
-                    return lhs.address.localizedCaseInsensitiveCompare(rhs.address) == .orderedAscending
-                }
-            )
-        }
-        .filter { application in
-            if application.bundlePath != nil { return true }
-            return application.workingDirectories.contains { $0.hasPrefix(NSHomeDirectory()) }
-                || application.projectDirectories.contains { $0.hasPrefix(NSHomeDirectory()) }
-        }
-        .sorted { lhs, rhs in
-            if lhs.uploadBytesPerSecond != rhs.uploadBytesPerSecond {
-                return lhs.uploadBytesPerSecond > rhs.uploadBytesPerSecond
-            }
-            if lhs.downloadBytesPerSecond != rhs.downloadBytesPerSecond {
-                return lhs.downloadBytesPerSecond > rhs.downloadBytesPerSecond
-            }
-            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
     }
 
@@ -810,7 +735,7 @@ final class NetworkTrafficMonitor {
         while let candidatePID = currentPID, candidatePID > 1, depth < 12 {
             if let runningApplication = NSRunningApplication(processIdentifier: pid_t(candidatePID)),
                let executableURL = runningApplication.executableURL,
-               let appURL = outermostApplicationURL(for: executableURL),
+               let appURL = ApplicationTrafficProjection.outermostApplicationURL(for: executableURL),
                appURL.standardizedFileURL.path != Bundle.main.bundleURL.standardizedFileURL.path {
                 let bundle = Bundle(url: appURL)
                 let name = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
@@ -866,46 +791,7 @@ final class NetworkTrafficMonitor {
         return normalized == home ? nil : normalized
     }
 
-    private static func outermostApplicationURL(for executableURL: URL) -> URL? {
-        let components = executableURL.standardizedFileURL.pathComponents
-        guard let appIndex = components.firstIndex(where: { $0.hasSuffix(".app") }) else {
-            return nil
-        }
-        return URL(fileURLWithPath: NSString.path(withComponents: Array(components[...appIndex])))
-    }
-
-    private func parse(_ line: String) -> (
-        pid: Int,
-        name: String,
-        download: Int,
-        upload: Int,
-        downloadDelta: Int,
-        uploadDelta: Int
-    )? {
-        let columns = line.split(separator: ",", omittingEmptySubsequences: false)
-        guard columns.count >= 3 else { return nil }
-
-        let processField = String(columns[0]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !processField.isEmpty, !processField.contains("<->") else { return nil }
-
-        let processParts = processField.split(separator: ".", omittingEmptySubsequences: false)
-        guard processParts.count >= 2,
-              let pid = Int(processParts.last ?? ""),
-              pid > 0 else {
-            return nil
-        }
-
-        let name = processParts.dropLast().joined(separator: ".")
-        guard !name.isEmpty else { return nil }
-
-        let downloadDelta = max(0, Int(columns[1]) ?? 0)
-        let uploadDelta = max(0, Int(columns[2]) ?? 0)
-        let download = downloadDelta / sampleInterval
-        let upload = uploadDelta / sampleInterval
-        return (pid, name, download, upload, downloadDelta, uploadDelta)
-    }
-
-    private static func connectionSnapshotsForAllProcesses() -> (
+    nonisolated private static func connectionSnapshotsForAllProcesses() -> (
         snapshots: [Int: ConnectionSnapshot],
         processNames: [Int: String]
     ) {
@@ -1082,146 +968,5 @@ final class NetworkTrafficMonitor {
             "requirements.txt", "settings.gradle", "settings.gradle.kts",
         ]
         return sourceExtensions.contains(extensionName) || projectFileNames.contains(name)
-    }
-}
-
-private final class NettopTrafficReader {
-    var onFrame: (([String]) -> Void)?
-    var onFailure: ((String) -> Void)?
-
-    private let interval: Int
-    private let externalOnly: Bool
-    private let queue = DispatchQueue(label: "devradar.network.nettop", qos: .utility)
-    private var process: Process?
-    private var stdinPipe: Pipe?
-    private var stdoutPipe: Pipe?
-    private var stderrPipe: Pipe?
-    private var lineBuffer = Data()
-    private var frameLines: [String] = []
-    private var flushWork: DispatchWorkItem?
-    private var droppedFirstFrame = false
-    private var shouldRun = false
-
-    init(interval: Int, externalOnly: Bool = false) {
-        self.interval = interval
-        self.externalOnly = externalOnly
-    }
-
-    func start() {
-        queue.async { [weak self] in
-            self?.shouldRun = true
-            self?.spawn()
-        }
-    }
-
-    func stop() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.shouldRun = false
-            self.process?.terminationHandler = nil
-            self.process?.terminate()
-            self.cleanup()
-            self.process = nil
-            self.stdinPipe = nil
-            self.stdoutPipe = nil
-            self.stderrPipe = nil
-        }
-    }
-
-    private func spawn() {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/script")
-        task.arguments = ["-q", "/dev/null", "/usr/bin/nettop"] +
-            NettopUploadRates.arguments(interval: interval, externalOnly: externalOnly)
-
-        let stdin = Pipe()
-        let stdout = Pipe()
-        let stderr = Pipe()
-        task.standardInput = stdin
-        task.standardOutput = stdout
-        task.standardError = stderr
-
-        // nettop polls stdin. Keeping a pseudo-TTY and stdin open prevents its
-        // terminal loop from busy-spinning when hosted by a menu-bar app.
-        stdinPipe = stdin
-        stdoutPipe = stdout
-        stderrPipe = stderr
-        lineBuffer.removeAll(keepingCapacity: true)
-        frameLines.removeAll(keepingCapacity: true)
-        droppedFirstFrame = false
-
-        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let self else { return }
-            self.queue.async {
-                self.consume(data)
-            }
-        }
-
-        task.terminationHandler = { [weak self] _ in
-            guard let queue = self?.queue else { return }
-            queue.async { [weak self] in
-                guard let self else { return }
-                self.cleanup()
-                guard self.shouldRun else { return }
-                self.queue.asyncAfter(deadline: .now() + 1) { [weak self] in
-                    self?.spawn()
-                }
-            }
-        }
-
-        do {
-            try task.run()
-            process = task
-        } catch {
-            onFailure?("无法启动网络监控：\(error.localizedDescription)")
-            if shouldRun {
-                queue.asyncAfter(deadline: .now() + 1) { [weak self] in
-                    self?.spawn()
-                }
-            }
-        }
-    }
-
-    private func consume(_ data: Data) {
-        lineBuffer.append(data)
-        while let newlineIndex = lineBuffer.firstIndex(of: 0x0A) {
-            let lineData = lineBuffer[lineBuffer.startIndex..<newlineIndex]
-            lineBuffer.removeSubrange(lineBuffer.startIndex...newlineIndex)
-            let line = String(decoding: lineData, as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !line.isEmpty {
-                frameLines.append(line)
-            }
-        }
-        scheduleFlush()
-    }
-
-    private func scheduleFlush() {
-        flushWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.flushFrame()
-        }
-        flushWork = work
-        queue.asyncAfter(deadline: .now() + 0.1, execute: work)
-    }
-
-    private func flushFrame() {
-        guard !frameLines.isEmpty else { return }
-        let frame = frameLines
-        frameLines.removeAll(keepingCapacity: true)
-
-        // The first delta-mode frame is cumulative state and is not a rate sample.
-        guard droppedFirstFrame else {
-            droppedFirstFrame = true
-            return
-        }
-        onFrame?(frame)
-    }
-
-    private func cleanup() {
-        stdoutPipe?.fileHandleForReading.readabilityHandler = nil
-        flushWork?.cancel()
-        flushWork = nil
     }
 }

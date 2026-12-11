@@ -16,8 +16,8 @@ struct ProcessTraffic: Identifiable, Hashable {
     let launchSourceName: String?
     let launchSourceBundlePath: String?
     let launchSourceBundleIdentifier: String?
-    let connectionCount: Int
-    let remoteEndpoints: [RemoteEndpoint]
+    var connectionCount: Int
+    var remoteEndpoints: [RemoteEndpoint]
 
     var id: Int { pid }
 
@@ -35,7 +35,7 @@ struct ProcessTraffic: Identifiable, Hashable {
     }
 }
 
-struct RemoteEndpoint: Identifiable, Hashable {
+nonisolated struct RemoteEndpoint: Identifiable, Hashable {
     let transport: String
     let address: String
     let state: String?
@@ -85,8 +85,8 @@ struct ApplicationTraffic: Identifiable, Hashable {
     let uploadedBytes: UInt64
     let projectDirectories: [String]
     let workingDirectories: [String]
-    let connectionCount: Int
-    let remoteEndpoints: [RemoteEndpoint]
+    var connectionCount: Int
+    var remoteEndpoints: [RemoteEndpoint]
 
     var processCount: Int { pids.count }
 }

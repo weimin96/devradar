@@ -24,9 +24,9 @@ final class AutomaticHTTPSEvidenceManager {
         }
     }
 
-    private(set) var records: [AutomaticHTTPSRecord] = []
+    var records: [AutomaticHTTPSRecord] { archive.records }
     private(set) var activeApps: Set<String> = []
-    var lastError: String?
+    var lastError: String? { archive.lastError }
 
     @ObservationIgnored private var sessions: [String: Running] = [:]
     @ObservationIgnored private var recentTriggers: [String: Date] = [:]
@@ -37,11 +37,14 @@ final class AutomaticHTTPSEvidenceManager {
             .appendingPathComponent("Library/Application Support/DevRadar/AutomaticHTTPS", isDirectory: true)
     }
 
-    private let directory: URL
+    private let archive: AutomaticHTTPSRecordArchive
 
-    init(directory: URL = AutomaticHTTPSEvidenceManager.defaultDirectory) {
-        self.directory = directory
-        restoreFromDisk()
+    convenience init(directory: URL = AutomaticHTTPSEvidenceManager.defaultDirectory) {
+        self.init(archive: AutomaticHTTPSRecordArchive(directory: directory))
+    }
+
+    init(archive: AutomaticHTTPSRecordArchive) {
+        self.archive = archive
     }
 
     func observe(application: ApplicationTraffic, newlyDetectedSpike: Bool, at now: Date) {
@@ -64,43 +67,28 @@ final class AutomaticHTTPSEvidenceManager {
             consecutiveHighSamples: count,
             activeCount: sessions.count, lastCapture: recentTriggers[application.id]
         ) else { return }
+        guard archive.acceptsNewSession(at: now) else { return }
         begin(application: application, triggeredAt: now)
     }
 
-    func stopAll() {
+    @discardableResult
+    func stopAll() -> Bool {
         for key in Array(sessions.keys) { finish(key: key, status: "stopped") }
         highSampleCount.removeAll()
+        return archive.flush()
     }
 
     @discardableResult
     func clearSavedRecords() -> Bool {
-        stopAll()
-        do {
-            do { try FileManager.default.removeItem(at: directory) }
-            catch let error as CocoaError where error.code == .fileNoSuchFile {}
-            records.removeAll()
-            recentTriggers.removeAll()
-            highSampleCount.removeAll()
-            lastError = nil
-            return true
-        } catch {
-            lastError = "自动连接证据清空失败：\(error.localizedDescription)"
-            return false
-        }
+        _ = stopAll()
+        guard archive.clear() else { return false }
+        recentTriggers.removeAll()
+        return true
     }
 
     @discardableResult
     func deleteRecord(_ record: AutomaticHTTPSRecord) -> Bool {
-        do {
-            do { try FileManager.default.removeItem(at: directory.appendingPathComponent(record.id.uuidString + ".json")) }
-            catch let error as CocoaError where error.code == .fileNoSuchFile {}
-            records.removeAll { $0.id == record.id }
-            lastError = nil
-            return true
-        } catch {
-            lastError = "自动连接证据删除失败：\(error.localizedDescription)"
-            return false
-        }
+        archive.delete(record)
     }
 
     private func begin(application: ApplicationTraffic, triggeredAt: Date) {
@@ -163,69 +151,6 @@ final class AutomaticHTTPSEvidenceManager {
             status: session.error.map { "\(status): \($0)" } ?? status,
             observations: session.captured
         )
-        records.insert(record, at: 0)
-        if records.count > AutomaticHTTPSPolicy.maxSavedRecords {
-            records.removeLast(records.count - AutomaticHTTPSPolicy.maxSavedRecords)
-        }
-        persist(record)
-    }
-
-    private func persist(_ record: AutomaticHTTPSRecord) {
-        do {
-            try FileManager.default.createDirectory(
-                at: directory, withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            encoder.dateEncodingStrategy = .iso8601
-            let url = directory.appendingPathComponent(record.id.uuidString + ".json")
-            try encoder.encode(record).write(to: url, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            lastError = nil
-            pruneStorage()
-        } catch {
-            lastError = "自动连接证据保存失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func restoreFromDisk() {
-        do {
-            let files: [URL]
-            do { files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
-            catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            var restored: [AutomaticHTTPSRecord] = []
-            for file in files where file.pathExtension == "json" {
-                do { restored.append(try decoder.decode(AutomaticHTTPSRecord.self, from: Data(contentsOf: file))) }
-                catch { lastError = "自动连接证据读取失败（\(file.lastPathComponent)）：\(error.localizedDescription)" }
-            }
-            records = Array(restored.filter { Date().timeIntervalSince($0.triggeredAt) < AutomaticHTTPSPolicy.retention }
-                .sorted { $0.triggeredAt > $1.triggeredAt }.prefix(AutomaticHTTPSPolicy.maxSavedRecords))
-            pruneStorage()
-        } catch {
-            lastError = "自动连接证据读取失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func pruneStorage() {
-        do {
-            let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            let retained = Set(records.map { $0.id.uuidString + ".json" })
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            for file in files where file.pathExtension == "json" && !retained.contains(file.lastPathComponent) {
-                do {
-                    _ = try decoder.decode(AutomaticHTTPSRecord.self, from: Data(contentsOf: file))
-                } catch {
-                    lastError = "自动连接证据读取失败，已保留原文件：\(file.lastPathComponent)"
-                    continue
-                }
-                try FileManager.default.removeItem(at: file)
-            }
-        } catch {
-            lastError = "自动连接证据清理失败：\(error.localizedDescription)"
-        }
+        archive.append(record)
     }
 }

@@ -37,12 +37,12 @@ final class NetworkTrafficHistoryStore {
         prune(now: Date())
     }
 
-    func record(applications: [ApplicationTraffic]) throws {
+    func record(applications: [ApplicationTraffic], observedAt: Date) throws {
         if let loadError { throw loadError }
         let now = Date()
         // 15-minute buckets keep 1/3/7-day rolling totals reasonably precise
         // without turning the tiny local history file into a per-sample log.
-        let hourStart = floor(now.timeIntervalSince1970 / 900) * 900
+        let hourStart = floor(observedAt.timeIntervalSince1970 / 900) * 900
 
         for app in applications {
             let current = TrafficTotals(
@@ -90,29 +90,14 @@ final class NetworkTrafficHistoryStore {
         }
     }
 
-    func snapshot(days: Int) -> TrafficHistorySnapshot {
-        let cutoff = Date().addingTimeInterval(-TimeInterval(days) * 24 * 60 * 60).timeIntervalSince1970
-        let matching = bucketsByKey.values.filter { $0.hourStart >= cutoff }
-        var grouped: [String: (
-            name: String,
-            bundlePath: String?,
-            bundleIdentifier: String?,
-            launchSourceName: String?,
-            totals: TrafficTotals
-        )] = [:]
-
-        for bucket in matching {
-            var entry = grouped[bucket.appID] ?? (
-                bucket.name,
-                bucket.bundlePath,
-                bucket.bundleIdentifier,
-                bucket.launchSourceName,
-                .zero
-            )
-            entry.name = bucket.name
-            entry.bundlePath = bucket.bundlePath
-            entry.bundleIdentifier = bucket.bundleIdentifier
-            entry.launchSourceName = bucket.launchSourceName
+    func snapshot(days: Int, asOf: Date = Date()) -> TrafficHistorySnapshot {
+        let end = asOf.timeIntervalSince1970
+        let cutoff = end - TimeInterval(days) * 24 * 60 * 60
+        var grouped: [String: (latest: Bucket, totals: TrafficTotals)] = [:]
+        for bucket in bucketsByKey.values where cutoff <= bucket.hourStart && bucket.hourStart <= end {
+            var entry = grouped[bucket.appID] ?? (bucket, .zero)
+            // Never let hash table iteration or JSON array order choose an app's identity.
+            if bucket.hourStart > entry.latest.hourStart { entry.latest = bucket }
             entry.totals.downloadedBytes += bucket.downloadedBytes
             entry.totals.uploadedBytes += bucket.uploadedBytes
             grouped[bucket.appID] = entry
@@ -121,10 +106,10 @@ final class NetworkTrafficHistoryStore {
         let applications = grouped.map { id, value in
             HistoricalApplicationTraffic(
                 id: id,
-                name: value.name,
-                bundlePath: value.bundlePath,
-                bundleIdentifier: value.bundleIdentifier,
-                launchSourceName: value.launchSourceName,
+                name: value.latest.name,
+                bundlePath: value.latest.bundlePath,
+                bundleIdentifier: value.latest.bundleIdentifier,
+                launchSourceName: value.latest.launchSourceName,
                 totals: value.totals
             )
         }
@@ -135,7 +120,8 @@ final class NetworkTrafficHistoryStore {
             if lhs.totals.downloadedBytes != rhs.totals.downloadedBytes {
                 return lhs.totals.downloadedBytes > rhs.totals.downloadedBytes
             }
-            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            let nameOrder = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            return nameOrder == .orderedSame ? lhs.id < rhs.id : nameOrder == .orderedAscending
         }
 
         let totals = applications.reduce(into: TrafficTotals.zero) { partial, app in

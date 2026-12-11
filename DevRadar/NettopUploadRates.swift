@@ -2,7 +2,7 @@ import Foundation
 
 /// Upload counters from nettop's non-loopback interface filter. Process
 /// summaries retain the system's accounting instead of summing live sockets.
-enum NettopUploadRates {
+nonisolated enum NettopUploadRates {
     enum ParseError: LocalizedError {
         case columns
         case counter(Int)

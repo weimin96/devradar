@@ -1,43 +1,6 @@
 import AppKit
 import Observation
 
-nonisolated final class ProjectLog: @unchecked Sendable {
-    private let lock = NSLock()
-    private var bytes = Data()
-    private var truncated = false
-
-    func append(_ data: Data) {
-        lock.lock()
-        defer { lock.unlock() }
-        bytes.append(data)
-        if bytes.count > 131_072 { bytes.removeFirst(bytes.count - 131_072); truncated = true }
-    }
-
-    var text: String {
-        lock.lock()
-        defer { lock.unlock() }
-        return (truncated ? "仅保留最近 128 KB 日志\n" : "") + String(decoding: bytes, as: UTF8.self)
-    }
-}
-
-@MainActor
-@Observable
-final class ProjectRun: Identifiable {
-    let id = UUID()
-    let projectID: UUID
-    let task: ProjectTask
-    let log = ProjectLog()
-    let cancellation = ProjectCancellation()
-    var state = "启动中"
-    var active = true
-
-    init(projectID: UUID, task: ProjectTask) {
-        self.projectID = projectID; self.task = task
-    }
-
-    func stop() { state = "停止中"; cancellation.cancel() }
-}
-
 struct ProjectGitRequest: Identifiable {
     let id = UUID()
     let project: ManagedProject
@@ -48,11 +11,10 @@ struct ProjectGitRequest: Identifiable {
 @MainActor
 @Observable
 final class ProjectManager {
-    static let shared = ProjectManager()
     private(set) var projects: [ManagedProject] = []
     var error: String?
     private(set) var loadFailed = false
-    private(set) var runs: [UUID: ProjectRun] = [:]
+    private var runs: [ProjectTaskKey: ProjectRun] = [:]
     private(set) var gitStates: [UUID: ProjectGitSnapshot] = [:]
     private(set) var gitMessages: [UUID: String] = [:]
     private(set) var gitProjectID: UUID?
@@ -100,28 +62,19 @@ final class ProjectManager {
     }
 
     func isBusy(_ project: ManagedProject) -> Bool {
-        gitProjectID == project.id || runs.values.contains { $0.projectID == project.id && $0.active }
+        gitProjectID == project.id || runs.values.contains { $0.projectID == project.id && $0.phase.isActive }
+    }
+
+    func run(for task: ProjectTask, in project: ManagedProject) -> ProjectRun? {
+        runs[ProjectTaskKey(projectID: project.id, taskID: task.id)]
     }
 
     func start(_ task: ProjectTask, in project: ManagedProject) {
-        guard !isQuitting, runs[task.id]?.active != true else { return }
+        let key = ProjectTaskKey(projectID: project.id, taskID: task.id)
+        guard !isQuitting, runs[key]?.phase.isActive != true else { return }
         do {
             let directory = try project.workingDirectory(for: task).path
-            let run = ProjectRun(projectID: project.id, task: task)
-            runs[task.id] = run
-            let cancellation = run.cancellation
-            let log = run.log
-            DispatchQueue.global(qos: .userInitiated).async {
-                let outcome: String
-                do {
-                    let result = try ProjectCommand.run(executable: "/bin/zsh", arguments: ["-lc", task.command],
-                        directory: directory, timeout: nil, cancellation: cancellation,
-                        onStarted: { ApplicationRunLoop.perform { if !cancellation.isCancelled { run.state = "运行中" } } },
-                        onOutput: log.append)
-                    outcome = result.cancelled ? "已停止" : result.exitCode == 0 ? "已结束" : "失败，退出码 \(result.exitCode)"
-                } catch { outcome = cancellation.isCancelled ? "已停止" : "失败：\(error.localizedDescription)" }
-                ApplicationRunLoop.perform { run.state = outcome; run.active = false }
-            }
+            runs[key] = ProjectRun.launch(task, projectID: project.id, directory: directory)
         } catch { self.error = error.localizedDescription }
     }
 
@@ -205,55 +158,12 @@ final class ProjectManager {
         )
     }
 
-    var hasActiveWork: Bool { gitProjectID != nil || runs.values.contains(where: \.active) }
+    var hasActiveWork: Bool { gitProjectID != nil || runs.values.contains { $0.phase.isActive } }
 
     func stopForQuit() {
         isQuitting = true
         gitRequest = nil
         cancelGit()
-        for run in runs.values where run.active { run.stop() }
-    }
-}
-
-@MainActor
-final class ProjectAppDelegate: NSObject, NSApplicationDelegate {
-    private var quitTimer: Timer?
-    private var preparingQuit = false
-    var prepareNetworkQuit: ((@escaping (Bool) -> Void) -> Void)?
-    var networkQuitReady: () -> Bool = { true }
-
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !preparingQuit, let prepareNetworkQuit else { return .terminateCancel }
-        let manager = ProjectManager.shared
-        if manager.hasActiveWork {
-            let alert = NSAlert()
-            alert.messageText = "停止项目任务并退出？"
-            alert.informativeText = "正在运行的项目任务和 Git 操作将被停止。"
-            alert.addButton(withTitle: "停止并退出")
-            alert.addButton(withTitle: "取消")
-            guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
-        }
-        preparingQuit = true
-        prepareNetworkQuit { [weak self] succeeded in
-            // Even a synchronous cleanup must reply after terminateLater is returned.
-            ApplicationRunLoop.perform { [weak self] in
-                guard let self else { return }
-                guard succeeded else {
-                    self.preparingQuit = false
-                    sender.reply(toApplicationShouldTerminate: false)
-                    return
-                }
-                manager.stopForQuit()
-                self.quitTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
-                    MainActor.assumeIsolated {
-                        guard let self, !manager.hasActiveWork, self.networkQuitReady() else { return }
-                        timer.invalidate(); self.quitTimer = nil
-                        sender.reply(toApplicationShouldTerminate: true)
-                    }
-                }
-                if let timer = self.quitTimer { RunLoop.main.add(timer, forMode: .modalPanel) }
-            }
-        }
-        return .terminateLater
+        for run in runs.values where run.phase.isActive { run.stop() }
     }
 }

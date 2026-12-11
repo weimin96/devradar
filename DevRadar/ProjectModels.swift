@@ -1,5 +1,10 @@
 import Foundation
 
+nonisolated struct ProjectTaskKey: Hashable, Sendable {
+    let projectID: UUID
+    let taskID: UUID
+}
+
 nonisolated struct ProjectTask: Codable, Identifiable, Equatable, Sendable {
     var id = UUID()
     var name = "开发服务"
@@ -49,15 +54,30 @@ nonisolated struct ProjectStore: Sendable {
 
     func load() throws -> [ManagedProject] {
         guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        return try JSONDecoder().decode([ManagedProject].self, from: Data(contentsOf: url))
+        let projects = try JSONDecoder().decode([ManagedProject].self, from: Data(contentsOf: url))
+        try Self.checkIdentities(projects)
+        return projects
     }
 
     func save(_ projects: [ManagedProject]) throws {
+        try Self.checkIdentities(projects)
         let parent = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(projects).write(to: url, options: .atomic)
+    }
+
+    private static func checkIdentities(_ projects: [ManagedProject]) throws {
+        var projectIDs = Set<UUID>()
+        for project in projects {
+            guard projectIDs.insert(project.id).inserted else {
+                throw ProjectError.message("项目配置中存在重复的项目 ID，请修正后重新读取")
+            }
+            guard Set(project.tasks.map(\.id)).count == project.tasks.count else {
+                throw ProjectError.message("项目「\(project.name)」内存在重复的任务 ID，请修正后重试")
+            }
+        }
     }
 
     static func checkDirectory(_ path: String) throws {

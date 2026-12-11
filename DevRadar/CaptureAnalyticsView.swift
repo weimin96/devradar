@@ -70,6 +70,7 @@ struct CaptureAnalyticsView: View {
                     proxySummary
                 } else {
                     applicationSummary
+                        .background(ConnectionInspectionPresence(owner: trafficMonitor.connectionInspection))
                 }
             }
             .padding(20)

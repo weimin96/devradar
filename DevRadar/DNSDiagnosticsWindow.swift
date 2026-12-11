@@ -152,7 +152,7 @@ private struct DNSDiagnosticsView: View {
                         if model.capture.running {
                             Button("停止监听") { model.capture.stop() }
                                 .buttonStyle(.bordered)
-                                .disabled(model.capture.state == .stopping)
+                                .disabled(model.capture.waitingForStop)
                         } else {
                             Button("开始监听") { model.capture.start() }
                                 .buttonStyle(.bordered)
@@ -354,6 +354,7 @@ private struct DNSDiagnosticsView: View {
             .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .background(ConnectionInspectionPresence(owner: trafficMonitor.connectionInspection))
         .onAppear { model.refreshConfiguration() }
         .onDisappear { model.capture.stop() }
     }
