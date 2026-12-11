@@ -3,6 +3,21 @@ import Foundation
 
 /// Resolve display origins and aggregate one live row per persistent application ID.
 enum ApplicationTrafficProjection {
+    /// Incident evidence may name only uploaders whose primary/external
+    /// generations matched. Don't attach an idle or recycled sibling PID
+    /// (or its endpoints) just because a different process in the app uploaded.
+    static func externalUploadSnapshot(_ application: ApplicationTraffic, verifiedRates: [Int: Int],
+                                       byPID: [Int: ProcessTraffic]) -> ApplicationTraffic {
+        var result = application
+        result.pids = application.pids.filter { (verifiedRates[$0] ?? 0) > 0 }
+        result.uploadBytesPerSecond = result.pids.reduce(0) { $0 + (verifiedRates[$1] ?? 0) }
+        let rows = result.pids.compactMap { byPID[$0] }
+        let endpoints = Set(rows.flatMap(\.remoteEndpoints))
+        result.remoteEndpoints = application.remoteEndpoints.filter { endpoints.contains($0) }
+        result.connectionCount = rows.reduce(0) { $0 + $1.connectionCount }
+        return result
+    }
+
     static func aggregate(
         _ processes: [ProcessTraffic],
         cumulativeTotals: inout [String: (download: UInt64, upload: UInt64)]
@@ -17,7 +32,6 @@ enum ApplicationTrafficProjection {
 
         func identity(for process: ProcessTraffic) -> ApplicationKey {
             let executableURL = process.executablePath.map(URL.init(fileURLWithPath:))
-                ?? NSRunningApplication(processIdentifier: pid_t(process.pid))?.executableURL
             if let executableURL,
                let appURL = outermostApplicationURL(for: executableURL) {
                 let bundle = Bundle(url: appURL)

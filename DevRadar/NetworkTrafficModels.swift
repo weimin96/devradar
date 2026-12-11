@@ -78,7 +78,7 @@ struct ApplicationTraffic: Identifiable, Hashable {
     let bundleIdentifier: String?
     let launchSourceName: String?
     let processNames: [String]
-    let pids: [Int]
+    var pids: [Int]
     let downloadBytesPerSecond: Int
     var uploadBytesPerSecond: Int
     let downloadedBytes: UInt64

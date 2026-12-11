@@ -52,7 +52,7 @@ struct PortWebProbeStateTests {
         check(state.responsivePorts.isEmpty, "disappearance invalidates a late reply even when the same owner returns")
 
         // Exercise the menubar entry points without lsof, network requests or process signals.
-        var scans: [([PortInfo]) -> Void] = []
+        var scans: [(AppPortScanner.Discovery) -> Void] = []
         var probes: [([Int], (Set<Int>) -> Void)] = []
         var stops: [(String?) -> Void] = []
         let app = AppPortScanner(discover: { scans.append($0) },
@@ -63,9 +63,9 @@ struct PortWebProbeStateTests {
         check(scans.count == 1 && app.isScanning, "refresh coalesces with the active scan")
         app.stopScanning()
         app.startScanning()
-        scans[0]([a])
+        scans[0](.success(.init(ports: [a])))
         check(app.isScanning && app.ports.isEmpty && probes.isEmpty, "old scan cannot finish or trigger probes in new session")
-        scans[1]([b])
+        scans[1](.success(.init(ports: [b])))
         check(!app.isScanning && probes[0].0 == [8000], "accepted discoveries dispatch only planned ports")
         app.stop(port: b, mode: .terminate)
         app.stopScanning()
@@ -74,9 +74,24 @@ struct PortWebProbeStateTests {
         check(!app.isWebService(port: 8000) && app.lastError == nil && scans.count == 2,
               "stop invalidates discovery, probe and process-stop callbacks")
         app.startScanning()
-        scans[2]([p, b])
+        scans[2](.success(.init(ports: [p, b])))
         probes.last!.1([8080])
         check(app.preferredWebPort(for: [b, p]) == 8080, "the UI prefers the confirmed current web service")
+        app.scan()
+        scans.last!(.failure(PortScannerError.commandFailed("test failure")))
+        check(app.ports == [p, b] && !app.isScanning && app.lastError?.contains("test failure") == true,
+              "failed refresh retains observed rows and displays a diagnostic")
+        app.scan()
+        scans.last!(.success(.init(ports: [], dockerUnavailable: true)))
+        check(app.ports.map(\.id) == [b.id] && app.preferredWebPort(for: app.ports) == nil && !app.isWebService(port: b.port) && app.lastError?.contains("Docker") == true,
+              "Docker failure retains stale containers without probing them")
+        app.scan()
+        scans.last!(.success(.init(ports: [])))
+        check(app.ports.isEmpty && app.lastError == nil, "successful empty scan clears previous rows and scan errors")
+
+        var outside = endpoint(5432)
+        outside.allowsLoopbackProbe = false
+        check(state.plan([outside], now: 160) == nil, "interface-only listeners do not trigger a localhost request")
         app.stopScanning()
         if CommandLine.arguments.dropFirst().contains("--loopback") {
             try await LoopbackWebProbeCheck.run()

@@ -9,4 +9,4 @@ swiftc -parse-as-library \
     "$project_root/DevRadar/NettopUploadRates.swift" \
     "$project_root/tests/NettopUploadRatesTests.swift" \
     -o "$checks_directory/upload-rates"
-"$checks_directory/upload-rates"
+"$checks_directory/upload-rates" "$@"

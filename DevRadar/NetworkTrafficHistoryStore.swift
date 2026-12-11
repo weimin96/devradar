@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct TrafficHistorySnapshot {
@@ -25,12 +26,17 @@ final class NetworkTrafficHistoryStore {
     private let saveInterval: TimeInterval = 20
     private var bucketsByKey: [String: Bucket] = [:]
     private var lastObservedSessionTotals: [String: TrafficTotals] = [:]
-    private var lastSaveAt = Date.distantPast
+    // Every window is a subset of retainedTotals; validated on load and before each frame.
+    private var retainedTotals = TrafficTotals.zero
+    private let uptime: () -> TimeInterval
+    private var lastAttempt: TimeInterval?
+    private var writeFailure: Error?
 
     private let overrideURL: URL?
     private(set) var loadError: Error?
 
-    init(url: URL? = nil) {
+    init(url: URL? = nil, uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.uptime = uptime
         overrideURL = url
         if url == nil { migrateLegacyStoreIfNeeded() }
         do { try load() } catch { loadError = error }
@@ -44,23 +50,27 @@ final class NetworkTrafficHistoryStore {
         // without turning the tiny local history file into a per-sample log.
         let hourStart = floor(observedAt.timeIntervalSince1970 / 900) * 900
 
+        guard let stamp = Int64(exactly: hourStart) else { throw CocoaError(.fileReadCorruptFile) }
+        var nextTotal = retainedTotals
+        var baselines: [String: TrafficTotals] = [:]
+        var deltas: [(ApplicationTraffic, UInt64, UInt64)] = []
+        // A rejected frame must not partially advance another app's baseline.
         for app in applications {
-            let current = TrafficTotals(
-                downloadedBytes: app.downloadedBytes,
-                uploadedBytes: app.uploadedBytes
-            )
+            let current = TrafficTotals(downloadedBytes: app.downloadedBytes, uploadedBytes: app.uploadedBytes)
+            guard baselines.updateValue(current, forKey: app.id) == nil else { throw CocoaError(.fileReadCorruptFile) }
             let previous = lastObservedSessionTotals[app.id] ?? .zero
-            let downloadedDelta = current.downloadedBytes >= previous.downloadedBytes
-                ? current.downloadedBytes - previous.downloadedBytes
-                : current.downloadedBytes
-            let uploadedDelta = current.uploadedBytes >= previous.uploadedBytes
-                ? current.uploadedBytes - previous.uploadedBytes
-                : current.uploadedBytes
-            lastObservedSessionTotals[app.id] = current
-
-            guard downloadedDelta > 0 || uploadedDelta > 0 else { continue }
-
-            let key = "\(app.id)|\(Int(hourStart))"
+            let down = current.downloadedBytes >= previous.downloadedBytes
+                ? current.downloadedBytes - previous.downloadedBytes : current.downloadedBytes
+            let up = current.uploadedBytes >= previous.uploadedBytes
+                ? current.uploadedBytes - previous.uploadedBytes : current.uploadedBytes
+            guard down != 0 || up != 0 else { continue }
+            try Self.accumulate(down, up, into: &nextTotal)
+            deltas.append((app, down, up))
+        }
+        lastObservedSessionTotals.merge(baselines) { _, new in new }
+        retainedTotals = nextTotal
+        for (app, downloadedDelta, uploadedDelta) in deltas {
+            let key = "\(app.id)|\(stamp)"
             if var bucket = bucketsByKey[key] {
                 bucket.name = app.name
                 bucket.bundlePath = app.bundlePath
@@ -83,11 +93,20 @@ final class NetworkTrafficHistoryStore {
             }
         }
 
-        if now.timeIntervalSince(lastSaveAt) >= saveInterval {
+        let tick = uptime()
+        if lastAttempt.map({ tick - $0 >= saveInterval }) ?? true {
             prune(now: now)
-            try save()
-            lastSaveAt = now
+            try flush()
+        } else if let writeFailure {
+            throw writeFailure // keep the error visible until a write really succeeds
         }
+    }
+
+    private static func accumulate(_ download: UInt64, _ upload: UInt64, into total: inout TrafficTotals) throws {
+        let (down, downOverflow) = total.downloadedBytes.addingReportingOverflow(download)
+        let (up, upOverflow) = total.uploadedBytes.addingReportingOverflow(upload)
+        guard !downOverflow, !upOverflow else { throw CocoaError(.fileReadCorruptFile) }
+        total = TrafficTotals(downloadedBytes: down, uploadedBytes: up)
     }
 
     func snapshot(days: Int, asOf: Date = Date()) -> TrafficHistorySnapshot {
@@ -132,44 +151,99 @@ final class NetworkTrafficHistoryStore {
     }
 
     func clear() throws {
-        do { try FileManager.default.removeItem(at: storageURL) }
-        catch let error as CocoaError where error.code == .fileNoSuchFile {}
+        if let parent = try directoryFD() {
+            defer { close(parent) }
+            if try regularLeaf(in: parent) {
+                // No recursive removeItem: a raced-in directory can never be deleted.
+                guard unlinkat(parent, storageURL.lastPathComponent, 0) == 0 || errno == ENOENT else {
+                    throw Self.diskError(.fileWriteUnknown)
+                }
+            }
+        }
         bucketsByKey.removeAll(keepingCapacity: false)
         lastObservedSessionTotals.removeAll(keepingCapacity: false)
-        lastSaveAt = Date()
+        retainedTotals = .zero
+        lastAttempt = uptime()
+        writeFailure = nil
         loadError = nil
     }
 
     func flush() throws {
         if let loadError { throw loadError }
-        try save()
+        lastAttempt = uptime()
+        do { try save(); writeFailure = nil }
+        catch { writeFailure = error; throw error }
     }
 
     private func prune(now: Date) {
         let cutoff = now.addingTimeInterval(-retention).timeIntervalSince1970
-        bucketsByKey = bucketsByKey.filter { $0.value.hourStart >= cutoff }
+        bucketsByKey = bucketsByKey.filter { _, bucket in
+            guard bucket.hourStart < cutoff else { return true }
+            retainedTotals.downloadedBytes -= bucket.downloadedBytes
+            retainedTotals.uploadedBytes -= bucket.uploadedBytes
+            return false
+        }
     }
 
     private func load() throws {
-        let data: Data
-        do { data = try Data(contentsOf: storageURL) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
+        guard let parent = try directoryFD() else { return }
+        defer { close(parent) }
+        let fd = openat(parent, storageURL.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { if errno == ENOENT { return }; throw Self.diskError(.fileReadUnknown) }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { throw CocoaError(.fileReadCorruptFile) }
+        let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).readToEnd() ?? Data()
         let payload = try JSONDecoder().decode(Payload.self, from: data)
         var loaded: [String: Bucket] = [:]
+        var total = TrafficTotals.zero
         for bucket in payload.buckets {
-            let key = "\(bucket.appID)|\(Int(bucket.hourStart))"
+            guard let stamp = Int64(exactly: bucket.hourStart), stamp % 900 == 0 else { throw CocoaError(.fileReadCorruptFile) }
+            try Self.accumulate(bucket.downloadedBytes, bucket.uploadedBytes, into: &total)
+            let key = "\(bucket.appID)|\(stamp)"
             guard loaded.updateValue(bucket, forKey: key) == nil else {
                 throw CocoaError(.fileReadCorruptFile)
             }
         }
         bucketsByKey = loaded
+        retainedTotals = total
     }
 
     private func save() throws {
         let payload = Payload(buckets: Array(bucketsByKey.values))
         let data = try JSONEncoder().encode(payload)
         try FileManager.default.createDirectory(at: storageURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: storageURL, options: [.atomic])
+        guard let parent = try directoryFD() else { throw CocoaError(.fileNoSuchFile) }
+        defer { close(parent) }
+        _ = try regularLeaf(in: parent)
+        let temp = ".network-history-" + UUID().uuidString
+        let fd = openat(parent, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { throw Self.diskError(.fileWriteUnknown) }
+        defer { _ = unlinkat(parent, temp, 0) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try handle.write(contentsOf: data)
+        try handle.close()
+        guard renameat(parent, temp, parent, storageURL.lastPathComponent) == 0 else { throw Self.diskError(.fileWriteUnknown) }
+    }
+
+    private static func diskError(_ code: CocoaError.Code) -> CocoaError {
+        CocoaError(code, userInfo: [NSUnderlyingErrorKey: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)])
+    }
+
+    private func directoryFD() throws -> Int32? {
+        let fd = Darwin.open(storageURL.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { if errno == ENOENT { return nil }; throw Self.diskError(.fileReadUnknown) }
+        return fd
+    }
+
+    private func regularLeaf(in parent: Int32) throws -> Bool {
+        var info = stat()
+        guard fstatat(parent, storageURL.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return false }
+            throw Self.diskError(.fileReadUnknown)
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG else { throw CocoaError(.fileReadCorruptFile) }
+        return true
     }
 
     private func migrateLegacyStoreIfNeeded() {

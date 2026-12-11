@@ -23,7 +23,8 @@ import Foundation
         precondition(first.observedAt == captured && first.lines == ["fixture.42,20,14"])
         precondition(second.observedAt == captured.addingTimeInterval(2) && second.lines == ["fixture.42,30,16"])
         precondition(!first.isAfterClear(11) && second.isAfterClear(11), "a queued pre-clear frame cannot resurrect old counters")
-        let row = NettopProcessRow.parse(first.lines[0], interval: 2)!
+        var primary = NettopPrimaryLedger()
+        let row = try primary.accept(first.lines, interval: 2)!.rows[42]!
         precondition(row.pid == 42 && row.download == 10 && row.upload == 7)
         stream.stop()
         let nextID = stream.start()
@@ -40,7 +41,7 @@ import Foundation
                 launchSourceName: "Fixture", launchSourceBundlePath: "/devradar-fixture/Editor.app",
                 launchSourceBundleIdentifier: bundleID, connectionCount: 0, remoteEndpoints: [])
         }
-        let a = pid(42, name: "Tool", bytes: row.uploadDelta, bundleID: nil)
+        let a = pid(42, name: "Tool", bytes: Int(row.uploadDelta), bundleID: nil)
         let b = pid(43, name: "TOOL", bytes: 3, bundleID: "fixture.editor")
         var counters: [String: (download: UInt64, upload: UInt64)] = [:]
         var reversed: [String: (download: UInt64, upload: UInt64)] = [:]

@@ -43,8 +43,22 @@ struct AutomaticHTTPSRecord: Codable, Identifiable {
         }
     }
 
-    var uploadedBytes: UInt64 {
-        latestFlows.reduce(UInt64(0)) { $0 &+ $1.uploadedBytes }
+    var uploadedBytes: UInt64? { Self.totalBytes(latestFlows.lazy.map(\.uploadedBytes)) }
+
+    static func totalBytes<S: Sequence>(_ bytes: S) -> UInt64? where S.Element == UInt64 {
+        var total: UInt64 = 0
+        for value in bytes {
+            let (next, overflow) = total.addingReportingOverflow(value)
+            guard !overflow else { return nil }
+            total = next
+        }
+        return total
+    }
+
+    static func displayBytes(_ value: UInt64?) -> String {
+        guard let value else { return "总量超出范围" }
+        guard let signed = Int64(exactly: value) else { return "\(value) 字节" }
+        return ByteCountFormatter.string(fromByteCount: signed, countStyle: .file)
     }
 }
 

@@ -10,37 +10,15 @@ enum LocalProxyState {
     case failed
 }
 
-struct LocalProxyEvent: Decodable, Identifiable {
-    var id = UUID()
-    var type: String
-    var requestID: String?
-    var timestamp: String?
-    var durationMs: Int64?
-    var method: String?
-    var host: String?
-    var path: String?
-    var status: Int?
-    var uploadBytes: Int64?
-    var downloadBytes: Int64?
-    var contentType: String?
-    var preview: String?
-    var message: String?
-
-    private enum CodingKeys: String, CodingKey {
-        case type, requestID = "requestId", timestamp, durationMs
-        case method, host, path, status, uploadBytes, downloadBytes
-        case contentType, preview, message
-    }
-}
-
 @Observable
 final class LocalProxyManager {
     var state = LocalProxyState.idle
     var applicationName = ""
     var proxyAddress = ""
-    var events: [LocalProxyEvent] = []
-    var requestCount = 0
-    var uploadedBytes: Int64 = 0
+    private var ledger = ProxySessionLedger()
+    var events: [LocalProxyEvent] { ledger.events }
+    var requestCount: Int { ledger.requestCount }
+    var uploadedBytes: Int64 { ledger.uploadedBytes }
     var lastError: String?
     var connectivityResult: String?
     var httpsDecryptionEnabled = false
@@ -75,7 +53,7 @@ final class LocalProxyManager {
 
     var isBusy: Bool { stopping || state == .starting || state == .listening }
     var isListening: Bool { !stopping && !exitUnconfirmed && state == .listening }
-    var retainedLimit: Int { 2000 }
+    var retainedLimit: Int { ledger.retainedLimit }
 
     static var caDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -112,9 +90,7 @@ final class LocalProxyManager {
         let session = generation
         applicationName = application.name // Only the user's original entry point.
         selectedApplication = application
-        events = []
-        requestCount = 0
-        uploadedBytes = 0
+        ledger = ProxySessionLedger()
         proxyAddress = ""
         lastError = nil
         connectivityResult = nil
@@ -196,7 +172,7 @@ final class LocalProxyManager {
         timer = nil
         // Even before the backup is written an in-progress apply can change
         // system routing. The controller joins apply/restore and verifies the journal.
-        systemProxy.restore { [weak self] restored in
+        systemProxy.restoreForStop { [weak self] restored in
             guard let self else { return }
             guard restored else {
                 self.lastError = self.stopOwnedHelper == nil
@@ -215,7 +191,7 @@ final class LocalProxyManager {
                 MainActor.assumeIsolated {
                     guard let self, self.waitingForExit else { return }
                     self.exitUnconfirmed = true
-                    self.lastError = "系统代理已恢复，但尚未确认抓包进程退出；请重试停止"
+                    self.lastError = "已发出停止请求，但尚未确认抓包进程退出；请重试停止"
                     self.finishStop(false)
                 }
             }
@@ -229,6 +205,7 @@ final class LocalProxyManager {
 
     // Only the matching Foundation Process termination handler acknowledges exit.
     func ownedHelperDidExit() {
+        ledger.finish()
         timer?.invalidate()
         timer = nil
         stopOwnedHelper = nil
@@ -268,9 +245,7 @@ final class LocalProxyManager {
 
     func clear() {
         guard !isBusy else { return }
-        events.removeAll()
-        requestCount = 0
-        uploadedBytes = 0
+        ledger = ProxySessionLedger()
         applicationName = ""
         selectedApplication = nil
         proxyAddress = ""
@@ -387,28 +362,17 @@ final class LocalProxyManager {
     }
 
     private func consume(_ data: Data) {
-        guard var result = try? JSONDecoder().decode(LocalProxyEvent.self, from: data) else { return }
-        if result.type == "ready", let address = result.host {
+        switch ledger.consume(data) {
+        case let .ready(address):
+            guard state == .starting else { return }
             proxyAddress = address
             state = .listening
-            return
-        }
-        if result.type == "started" {
-            requestCount += 1
-            events.append(result)
-        } else if let requestID = result.requestID,
-                  let index = events.firstIndex(where: { $0.requestID == requestID }) {
-            result.id = events[index].id
-            events[index] = result
-        } else {
-            if result.type == "request" || result.type == "error" || result.type == "upgrade" {
-                requestCount += 1
-            }
-            events.append(result)
-        }
-        uploadedBytes += max(0, result.uploadBytes ?? 0)
-        if events.count > retainedLimit {
-            events.removeFirst(events.count - retainedLimit)
+        case .invalid:
+            lastError = "代理事件格式不完整或与当前版本不匹配，部分记录不可用"
+        case .applied:
+            if ledger.hasGap { lastError = "代理事件流存在缺口；累计计数来自引擎，明细可能不完整" }
+        case .stale:
+            break
         }
     }
 
@@ -443,23 +407,5 @@ final class LocalProxyManager {
         } catch {
             lastError = "导出会话失败：\(error.localizedDescription)"
         }
-    }
-}
-
-/// Each stdout reader owns its partial frame, including during session turnover.
-nonisolated private final class ProxyEventLineBuffer: @unchecked Sendable {
-    private let lock = NSLock()
-    private var pending = Data()
-
-    func consume(_ data: Data) -> [Data] {
-        lock.lock()
-        defer { lock.unlock() }
-        pending.append(data)
-        var lines: [Data] = []
-        while let newline = pending.firstIndex(of: 10) {
-            lines.append(Data(pending.prefix(upTo: newline)))
-            pending.removeSubrange(...newline)
-        }
-        return lines
     }
 }

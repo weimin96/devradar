@@ -34,13 +34,14 @@ nonisolated struct ProjectPortImport {
     @MainActor
     private static func launchTask(for port: PortInfo, root: String) -> ProjectTask? {
         guard port.containerID == nil, let directory = port.directory, let executable = port.executable,
-              let identity = port.processIdentity, identity.executable == executable,
+              let observedCommand = port.command, let identity = try? PortScanner.verifiedListener(port),
               let liveDirectory = PortScanner.workingDirectory(for: port.pid) else { return nil }
         let working = URL(fileURLWithPath: directory).resolvingSymlinksInPath().standardizedFileURL.path
         guard URL(fileURLWithPath: liveDirectory).resolvingSymlinksInPath().standardizedFileURL.path == working,
               working == root || working.hasPrefix(root + "/"),
               let arguments = arguments(for: port.pid, executable: executable),
-              ProcessIdentity.read(pid: port.pid) == identity,
+              PortScanner.currentCommand(for: port.pid) == observedCommand,
+              (try? PortScanner.verifiedListener(port)) == identity,
               let command = command(arguments: arguments, executable: executable) else { return nil }
         let relative = working == root ? "." : String(working.dropFirst(root.count + 1))
         let name = working == root ? port.runtimeName : "\(port.runtimeName) · \(URL(fileURLWithPath: working).lastPathComponent)"

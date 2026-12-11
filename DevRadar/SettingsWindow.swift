@@ -95,7 +95,7 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.menu)
                 }
-                if let error = trafficMonitor.lastError {
+                if let error = trafficMonitor.historyClearError ?? trafficMonitor.lastError {
                     Text(error)
                         .font(.caption2)
                         .foregroundStyle(Color(nsColor: .systemRed))
@@ -103,6 +103,7 @@ struct SettingsView: View {
                 Button("清空网络记录", role: .destructive) {
                     showClearTrafficConfirmation = true
                 }
+                .disabled(trafficMonitor.isClearingHistory)
             }
 
             Section("抓包") {

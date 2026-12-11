@@ -40,11 +40,18 @@ struct ProjectManagementTests {
 
     @MainActor
     static func main() async throws {
+        if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--snapshot-writer" {
+            try writerFixture(in: URL(fileURLWithPath: CommandLine.arguments[2]), name: CommandLine.arguments[3])
+            return
+        }
         let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("DevRadar 项目验证 \(UUID())")
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: workspace) }
         try modalCleanupCompletion()
         try configuration(in: workspace)
+        try privateConfiguration(in: workspace)
+        try staleWriter(in: workspace)
+        try competingWriters(in: workspace)
         try synchronization(in: workspace)
         try execution(in: workspace)
         try terminationBoundary(in: workspace)
@@ -60,7 +67,7 @@ struct ProjectManagementTests {
         let task = ProjectTask(name: "打印路径", command: "pwd")
         let project = ManagedProject(name: "中文项目", directory: workspace.path, tasks: [task])
         try ProjectStore.validate(project, among: [])
-        try store.save([project])
+        try store.save([project], replacing: .missing)
         try expect(try store.load() == [project], "project and task identities survive reload")
         let duplicate = ManagedProject(name: "重复目录", directory: workspace.appendingPathComponent(".").path)
         try rejects("duplicate canonical directory must be rejected") { try ProjectStore.validate(duplicate, among: [project]) }
@@ -76,7 +83,7 @@ struct ProjectManagementTests {
         let before = try Data(contentsOf: store.url)
         var ambiguous = project
         ambiguous.tasks = [task, task]
-        try rejects("repeated task IDs inside the same project must not be saved") { try store.save([ambiguous]) }
+        try rejects("repeated task IDs inside the same project must not be saved") { try store.save([ambiguous], replacing: .file(before)) }
         try expect(try Data(contentsOf: store.url) == before, "invalid updates must preserve the original file")
         for malformed in [[ambiguous], [project, project]] {
             let input = try JSONEncoder().encode(malformed)
@@ -88,6 +95,101 @@ struct ProjectManagementTests {
         try rejects("corrupt configuration must be reported") { _ = try store.load() }
         try expect(try Data(contentsOf: store.url) == Data("invalid json".utf8), "failed load does not overwrite configuration")
         print("PASS: configuration roundtrip, duplicate paths, symlink escape, corrupt data")
+    }
+
+    static func privateConfiguration(in workspace: URL) throws {
+        let parent = workspace.appendingPathComponent("private-config")
+        let store = ProjectStore(url: parent.appendingPathComponent("projects.json"))
+        let originalMask = umask(mode_t(0o022)); defer { _ = umask(originalMask) }
+        func mode(_ url: URL) throws -> Int? {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            return (attributes[.posixPermissions] as? NSNumber)?.intValue
+        }
+        let project = ManagedProject(name: "权限测试", directory: parent.path)
+        let first = try store.save([project], replacing: .missing)
+        try expect(try mode(store.url) == 0o600 && mode(parent) == 0o700, "new configuration must start private")
+        // Simulate a legacy installation; a successful rewrite must harden the file but not change existing directory ACLs.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: store.url.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o750], ofItemAtPath: parent.path)
+        let second = try store.save([project], replacing: first)
+        try expect(try mode(store.url) == 0o600 && mode(parent) == 0o750, "replacement keeps only the new inode private")
+        let before = try Data(contentsOf: store.url)
+        try expect(chflags(store.url.path, UInt32(UF_IMMUTABLE)) == 0, "inject temporary-file rename failure")
+        defer { _ = chflags(store.url.path, 0) }
+        try rejects("publishing over an immutable file must fail") { try store.save([], replacing: second) }
+        try expect(try Data(contentsOf: store.url) == before && mode(store.url) == 0o600,
+                   "failed publication leaves the durable archive unchanged")
+        try expect(try FileManager.default.contentsOfDirectory(atPath: parent.path) == ["projects.json"],
+                   "failed private publication removes its temporary file")
+        print("PASS: owner-only new/replaced file, private new directory, failed rename leaves original bytes")
+    }
+
+    @MainActor
+    static func staleWriter(in workspace: URL) throws {
+        let store = ProjectStore(url: workspace.appendingPathComponent("snapshot-conflict/projects.json"))
+        let first = ProjectManager(store: store), stale = ProjectManager(store: store)
+        let a = ManagedProject(name: "进程一的项目", directory: workspace.path)
+        let b = ManagedProject(name: "进程二的项目", directory: workspace.appendingPathComponent("snapshot-conflict").path)
+        try first.save(a, replacing: nil)
+        let durable = try Data(contentsOf: store.url)
+        try rejects("a stale writer must not silently replace a newer file") { try stale.save(b, replacing: nil) }
+        try expect(try Data(contentsOf: store.url) == durable, "conflict preserves the winner's exact bytes")
+        stale.reload()
+        try stale.save(b, replacing: nil)
+        try expect(try store.load() == [a, b], "explicit reload makes a later edit safe")
+        var current = a, oldDraft = a
+        current.name = "更名"; oldDraft.name = "旧编辑窗"
+        try stale.save(current, replacing: a)
+        first.reload()
+        try rejects("an editor opened before reload must not clobber another edit") { try first.save(oldDraft, replacing: a) }
+        try expect(!first.remove(a) && (try? store.load()) == [current, b], "stale removal confirmation cannot delete the renamed project")
+        // A decode failure after a concurrent external change must not become an empty successful save.
+        let external = Data("external-invalid-bytes".utf8)
+        try external.write(to: store.url, options: .atomic)
+        try expect(!first.remove(current) && first.loadFailed, "a second process may replace the file before deletion")
+        try expect(try Data(contentsOf: store.url) == external, "conflict must leave corrupt external bytes untouched")
+        first.reload()
+        try expect(first.loadFailed, "unreadable snapshots block writes until explicitly recovered")
+        print("PASS: stale create, edit and remove preserve disk changes; reload enables safe retry")
+    }
+
+    static func writerFixture(in root: URL, name: String) throws {
+        let store = ProjectStore(url: root.appendingPathComponent("race.json"))
+        let initial = try store.snapshot()
+        try Data().write(to: root.appendingPathComponent(name + ".ready"))
+        let gate = root.appendingPathComponent("release"), deadline = Date().addingTimeInterval(8)
+        while !FileManager.default.fileExists(atPath: gate.path) && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        try expect(FileManager.default.fileExists(atPath: gate.path), "writer fixture timed out waiting for its gate")
+        let item = ManagedProject(name: name, directory: root.path)
+        let won: Bool
+        do { try store.save(initial.projects + [item], replacing: initial.revision); won = true }
+        catch is ProjectStore.WriteConflict { won = false }
+        try Data((won ? "won" : "rejected").utf8).write(to: root.appendingPathComponent(name + ".result"))
+    }
+
+    static func competingWriters(in workspace: URL) throws {
+        let race = workspace.appendingPathComponent("concurrent")
+        try FileManager.default.createDirectory(at: race, withIntermediateDirectories: true)
+        var children: [Process] = []
+        defer { for child in children where child.isRunning { child.terminate(); child.waitUntilExit() } }
+        let names = (0..<6).map { "writer-\($0)" }
+        for name in names {
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+            child.arguments = ["--snapshot-writer", race.path, name]
+            try child.run()
+            children.append(child)
+        }
+        let deadline = Date().addingTimeInterval(8)
+        func allReady() -> Bool { names.allSatisfy { FileManager.default.fileExists(atPath: race.appendingPathComponent($0 + ".ready").path) } }
+        while !allReady() && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        try expect(allReady(), "all writers must hold the same durable snapshot before release")
+        try Data().write(to: race.appendingPathComponent("release"))
+        for child in children { child.waitUntilExit(); try expect(child.terminationStatus == 0, "writer fixture failed") }
+        let winners = try names.filter { try String(contentsOf: race.appendingPathComponent($0 + ".result"), encoding: .utf8) == "won" }
+        let durable = try ProjectStore(url: race.appendingPathComponent("race.json")).load()
+        try expect(winners.count == 1 && durable.map(\.name) == winners, "exactly one process can replace a given revision")
+        print("PASS: six independently launched writer processes share one commit point")
     }
 
     static func synchronization(in workspace: URL) throws {
@@ -209,7 +311,7 @@ struct ProjectManagementTests {
         for dir in [dirA, dirB] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
         let first = ManagedProject(name: "甲", directory: dirA.path, tasks: [a])
         let second = ManagedProject(name: "乙", directory: dirB.path, tasks: [b])
-        try store.save([first, second])
+        try store.save([first, second], replacing: .missing)
         let manager = ProjectManager(store: store)
         defer { manager.stopForQuit() }
         try expect(!manager.loadFailed && manager.projects == [first, second], "load legacy cross-project repeated task UUIDs without rewriting them")
@@ -260,7 +362,7 @@ struct ProjectManagementTests {
         let secondTask = ProjectTask(name: "独立运行", command: "/bin/sleep 31")
         let fastTask = ProjectTask(name: "快速退出", command: "exit 7")
         let project = ManagedProject(name: "任务生命周期", directory: workspace.path, tasks: [task, secondTask, fastTask])
-        try manager.save(project)
+        try manager.save(project, replacing: nil)
         manager.start(task, in: project)
         guard let run = manager.run(for: task, in: project) else { throw ProjectError.message("run was not created") }
         try expect(run.phase == .starting, "the panel and log initially read starting from the same run")
@@ -283,7 +385,7 @@ struct ProjectManagementTests {
         while fastRun.phase.isActive && Date() < fastDeadline { try await Task.sleep(nanoseconds: 20_000_000) }
         fastRun.stop()
         try expect(fastRun.phase == .finished(.exited(7)), "a late stop preserves an actual nonzero exit")
-        try rejects("running project cannot be edited") { try manager.save(project) }
+        try rejects("running project cannot be edited") { try manager.save(project, replacing: project) }
         manager.stopForQuit()
         let deadline = Date().addingTimeInterval(5)
         while manager.hasActiveWork && Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
@@ -297,14 +399,14 @@ struct ProjectManagementTests {
         try expect(log.text.hasPrefix("仅保留最近") && log.text.count < 132_000, "display log retention is bounded")
         let staleStore = ProjectStore(url: workspace.appendingPathComponent("失效项目/projects.json"))
         let staleProject = ManagedProject(name: "目录已失效", directory: workspace.appendingPathComponent("不存在").path)
-        try staleStore.save([staleProject])
+        try staleStore.save([staleProject], replacing: .missing)
         let staleManager = ProjectManager(store: staleStore)
         try expect(staleManager.remove(staleProject), "a project with a missing directory must remain removable")
         try expect(try staleStore.load().isEmpty, "removing a project only deletes its configuration")
         try Data("broken".utf8).write(to: store.url)
         let broken = ProjectManager(store: store)
         try expect(broken.loadFailed, "load failure is exposed")
-        try rejects("load failure must block overwriting stored projects") { try broken.save(project) }
+        try rejects("load failure must block overwriting stored projects") { try broken.save(project, replacing: nil) }
         try expect(try Data(contentsOf: store.url) == Data("broken".utf8), "failed load preserves source file")
         print("PASS: duplicate launch, edit guard, quit lifecycle, log limit, failed-load write protection")
     }

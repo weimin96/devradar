@@ -102,7 +102,7 @@ private struct AutomaticHTTPSEvidenceView: View {
                 Spacer()
                 Text(record.status == "completed" ? "已记录" : record.status)
                     .foregroundStyle(.secondary)
-                Text("↑ " + bytes(record.uploadedBytes))
+                Text("↑ " + AutomaticHTTPSRecord.displayBytes(record.uploadedBytes))
                     .font(.caption.monospacedDigit())
             }
             .font(.caption)
@@ -130,7 +130,4 @@ private struct AutomaticHTTPSEvidenceView: View {
         }
     }
 
-    private func bytes(_ value: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .file)
-    }
 }

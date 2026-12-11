@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -38,30 +39,64 @@ import (
 const maxBodySample = 2048
 
 type event struct {
-	RequestID     string `json:"requestId,omitempty"`
-	Timestamp     string `json:"timestamp,omitempty"`
-	DurationMs    int64  `json:"durationMs,omitempty"`
-	Type          string `json:"type"`
-	Method        string `json:"method,omitempty"`
-	Host          string `json:"host,omitempty"`
-	Path          string `json:"path,omitempty"`
-	Status        int    `json:"status,omitempty"`
-	UploadBytes   int64  `json:"uploadBytes,omitempty"`
-	DownloadBytes int64  `json:"downloadBytes,omitempty"`
-	ContentType   string `json:"contentType,omitempty"`
-	Preview       string `json:"preview,omitempty"`
-	Message       string `json:"message,omitempty"`
+	// Session-wide facts. The UI window is bounded and is not an accounting ledger.
+	Sequence         uint64 `json:"sequence"`
+	RequestsStarted  int64  `json:"requestsStarted"`
+	TotalUploadBytes int64  `json:"totalUploadBytes"`
+	RequestID        string `json:"requestId,omitempty"`
+	Timestamp        string `json:"timestamp,omitempty"`
+	DurationMs       int64  `json:"durationMs,omitempty"`
+	Type             string `json:"type"`
+	Method           string `json:"method,omitempty"`
+	Host             string `json:"host,omitempty"`
+	Path             string `json:"path,omitempty"`
+	Status           int    `json:"status,omitempty"`
+	UploadBytes      int64  `json:"uploadBytes,omitempty"`
+	DownloadBytes    int64  `json:"downloadBytes,omitempty"`
+	ContentType      string `json:"contentType,omitempty"`
+	Preview          string `json:"preview,omitempty"`
+	Message          string `json:"message,omitempty"`
 }
 
 type reporter struct {
-	mu  sync.Mutex
-	enc *json.Encoder
+	mu               sync.Mutex
+	enc              *json.Encoder
+	sequence         uint64
+	requestsStarted  int64
+	totalUploadBytes int64
+	writeErr         error
+	onWriteError     func()
 }
 
-func (r *reporter) send(e event) {
+func (r *reporter) send(e event) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	_ = r.enc.Encode(e)
+	if r.writeErr != nil {
+		return r.writeErr
+	}
+	var started int64
+	if e.Type == "started" && e.RequestID != "" {
+		started = 1
+	}
+	upload := max(e.UploadBytes, 0)
+	// Validate the entire snapshot before advancing any one counter.
+	if r.sequence == math.MaxUint64 || r.requestsStarted > math.MaxInt64-started ||
+		r.totalUploadBytes > math.MaxInt64-upload {
+		r.writeErr = errors.New("helper telemetry counter overflow")
+	} else {
+		e.Sequence = r.sequence + 1
+		e.RequestsStarted = r.requestsStarted + started
+		e.TotalUploadBytes = r.totalUploadBytes + upload
+		r.writeErr = r.enc.Encode(e)
+		if r.writeErr == nil {
+			r.sequence, r.requestsStarted, r.totalUploadBytes = e.Sequence, e.RequestsStarted, e.TotalUploadBytes
+		}
+	}
+	// Neither a partial JSON line nor overflowing telemetry can safely resume.
+	if r.writeErr != nil && r.onWriteError != nil {
+		r.onWriteError()
+	}
+	return r.writeErr
 }
 
 type certificateAuthority struct {
@@ -685,7 +720,9 @@ func main() {
 	if !strings.HasPrefix(ln.Addr().String(), "127.0.0.1:") && !strings.HasPrefix(ln.Addr().String(), "[::1]:") {
 		log.Fatal("proxy must listen on loopback")
 	}
-	report := &reporter{enc: json.NewEncoder(os.Stdout)}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	report := &reporter{enc: json.NewEncoder(os.Stdout), onWriteError: stop}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	var upstreamURL *url.URL
@@ -701,9 +738,9 @@ func main() {
 	}
 	p := &proxy{report: report, ca: ca, intercept: *intercept, preview: *preview, transport: transport, localAddress: ln.Addr().String(), upstreamProxy: upstreamURL}
 	srv := &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
-	report.send(event{Type: "ready", Host: ln.Addr().String()})
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	if err := report.send(event{Type: "ready", Host: ln.Addr().String()}); err != nil {
+		log.Fatal("helper telemetry unavailable")
+	}
 	// Every proxy session has a hard lifetime even if DevRadar crashes or is
 	// forcibly terminated. Do not leave a decrypting loopback service running.
 	deadline := time.AfterFunc(10*time.Minute, stop)

@@ -32,8 +32,9 @@ enum ProjectWindows {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 580),
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.title = manager.projects.contains(where: { $0.id == project?.id }) ? "DevRadar · 项目设置" : "DevRadar · 添加项目"
+        let original = manager.projects.first { $0.id == project?.id }
         window.contentView = NSHostingView(rootView: ProjectEditor(project: project ?? ManagedProject(name: "", directory: ""), importNote: importNote) { [weak window] updated in
-            try manager.save(updated)
+            try manager.save(updated, replacing: original)
             window?.close()
         } cancel: { [weak window] in window?.close() })
         window.tabbingMode = .disallowed

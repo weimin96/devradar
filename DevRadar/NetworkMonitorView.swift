@@ -144,6 +144,14 @@ struct NetworkMonitorView: View {
             header
             autoHTTPSRecords
             Divider()
+            if timeRange == .realtime, let error = trafficMonitor.primaryFrameError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+                    .padding(.vertical, 4)
+            }
             applicationList
             if packetCapture.state != .idle {
                 Divider()
@@ -466,6 +474,11 @@ struct NetworkMonitorView: View {
         } else if !trafficMonitor.isRunning, let error = trafficMonitor.lastError {
             Text(error)
                 .foregroundStyle(Color(nsColor: .systemRed))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+        } else if trafficMonitor.primaryFrameError != nil && trafficMonitor.applications.isEmpty {
+            Text("尚无可显示的有效流量采样")
+                .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
         } else if realtimeApplications.isEmpty {

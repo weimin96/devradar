@@ -25,23 +25,51 @@ struct CaptureSessionControl {
 struct CaptureChildOperations {
     enum StopResult { case sent, noLongerOwned, unconfirmed }
 
-    let interrupt: (pid_t) -> StopResult
-    let exited: (pid_t) -> Bool
+    struct Birth: Equatable { let seconds: UInt64; let microseconds: UInt64 }
+    enum Observation: Equatable { case child(Birth), gone, unknown }
+    struct Lease { fileprivate let pid: pid_t; fileprivate let initial: Observation }
+
+    let observe: (pid_t) -> Observation
+    let sendInterrupt: (pid_t) -> StopResult
     let now: () -> Date
     let schedule: (@escaping @MainActor @Sendable () -> Void) -> Timer
 
+    func register(_ pid: pid_t) -> Lease { Lease(pid: pid, initial: observe(pid)) }
+
+    func interrupt(_ lease: Lease) -> StopResult {
+        let current = observe(lease.pid)
+        if current == .gone || lease.initial == .gone { return .noLongerOwned }
+        guard case .child(let birth) = lease.initial, case .child(let observed) = current else {
+            return .unconfirmed
+        }
+        guard birth == observed else { return .noLongerOwned }
+        return sendInterrupt(lease.pid)
+    }
+
+    func exited(_ lease: Lease) -> Bool {
+        let current = observe(lease.pid)
+        if current == .gone || lease.initial == .gone { return true }
+        if case .child(let saved) = lease.initial, case .child(let found) = current {
+            return saved != found
+        }
+        return false
+    }
+
     static var system: Self {
         Self(
-            interrupt: { pid in
-                var executable = [CChar](repeating: 0, count: 4096)
-                let count = proc_pidpath(pid, &executable, UInt32(executable.count))
-                guard count > 0 else {
-                    return kill(pid, 0) == -1 && errno == ESRCH ? .noLongerOwned : .unconfirmed
+            observe: { pid in
+                var info = proc_bsdinfo()
+                let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+                guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else {
+                    return kill(pid, 0) == -1 && errno == ESRCH ? .gone : .unknown
                 }
-                guard String(cString: executable) == "/usr/sbin/tcpdump" else { return .noLongerOwned }
-                return kill(pid, SIGINT) == 0 ? .sent : .unconfirmed
+                var path = [CChar](repeating: 0, count: 4096)
+                guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return .unknown }
+                guard String(cString: path) == "/usr/sbin/tcpdump" else { return .gone }
+                guard info.pbi_start_tvsec > 0 else { return .unknown }
+                return .child(Birth(seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec))
             },
-            exited: { kill($0, 0) == -1 && errno == ESRCH },
+            sendInterrupt: { kill($0, SIGINT) == 0 ? .sent : .unconfirmed },
             now: Date.init,
             schedule: { tick in
                 let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in

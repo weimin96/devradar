@@ -30,16 +30,26 @@ struct HTTPSConnectionTracker {
     private(set) var connections: [String: HTTPSConnection] = [:]
     private var currentPID: Int?
     private let allowedPIDs: Set<Int>
-    private var frameCount = 0
+    enum Failure: Error, Equatable, LocalizedError {
+        case invalidRawCount, totalOverflow
+        var errorDescription: String? {
+            switch self {
+            case .invalidRawCount: return "连接原始字节计数无效，已停止采样；请重新选择应用"
+            case .totalOverflow: return "连接累计字节数超出范围，已停止采样；请重新选择应用"
+            }
+        }
+    }
+    private(set) var failure: Failure?
+
 
     init(pids: [Int]) {
         allowedPIDs = Set(pids)
     }
 
-    mutating func consume(line raw: String, at date: Date) -> Bool {
+    mutating func consume(line raw: String, at date: Date) throws -> Bool {
+        if let failure { throw failure }
         let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if line.hasPrefix(",bytes_in,bytes_out") {
-            frameCount += 1
             currentPID = nil
             connections = connections.filter { date.timeIntervalSince($0.value.lastObserved) <= 30 }
             if connections.count > 300 {
@@ -56,8 +66,7 @@ struct HTTPSConnectionTracker {
             currentPID = Int(pidString)
             return false
         }
-        guard let pid = currentPID, allowedPIDs.contains(pid),
-              let bytesIn = UInt64(fields[1]), let bytesOut = UInt64(fields[2]) else {
+        guard let pid = currentPID, allowedPIDs.contains(pid) else {
             return false
         }
         let components = name.split(separator: " ", maxSplits: 1)
@@ -74,13 +83,24 @@ struct HTTPSConnectionTracker {
               let port = Int(remote[remote.index(after: separator)...]),
               port > 0 && port <= 65535 else { return false }
         let id = "\(pid)|\(transport)|\(local)|\(remote)"
+        guard let bytesIn = UInt64(fields[1]), let bytesOut = UInt64(fields[2]) else {
+            failure = .invalidRawCount
+            throw Failure.invalidRawCount
+        }
         if var previous = connections[id] {
-            // Interface reconnection and process reuse can reset counters.
-            // Never subtract backwards or carry earlier baseline into a new flow.
-            previous.uploadedBytes += bytesOut >= previous.latestBytesOut
-                ? bytesOut - previous.latestBytesOut : 0
-            previous.downloadedBytes += bytesIn >= previous.latestBytesIn
-                ? bytesIn - previous.latestBytesIn : 0
+            // A raw counter regression only re-baselines that direction. Prior
+            // measured deltas remain; the regressed amount is not an observation.
+            // Validate both totals before updating either value or its baseline.
+            let sent = bytesOut >= previous.latestBytesOut ? bytesOut - previous.latestBytesOut : 0
+            let received = bytesIn >= previous.latestBytesIn ? bytesIn - previous.latestBytesIn : 0
+            let upload = previous.uploadedBytes.addingReportingOverflow(sent)
+            let download = previous.downloadedBytes.addingReportingOverflow(received)
+            guard !upload.overflow, !download.overflow else {
+                failure = .totalOverflow
+                throw Failure.totalOverflow
+            }
+            previous.uploadedBytes = upload.partialValue
+            previous.downloadedBytes = download.partialValue
             previous.latestBytesOut = bytesOut
             previous.latestBytesIn = bytesIn
             previous.lastObserved = date
@@ -105,9 +125,5 @@ struct HTTPSConnectionTracker {
                 }
                 return $0.remoteAddress < $1.remoteAddress
             }
-    }
-
-    var monitoredUploadBytes: UInt64 {
-        observed443Connections.reduce(0) { $0 + $1.uploadedBytes }
     }
 }

@@ -41,7 +41,7 @@ struct CombinedUploadEvidenceDetailView: View {
                 HStack(spacing: 12) {
                     Text("触发时 PID：\(incident.observedPIDs.map(String.init).joined(separator: ", "))")
                     Spacer()
-                    Text(incident.isComplete ? "速率采样已完成" : "速率采样中")
+                    Text(incident.observationState.label)
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -94,7 +94,7 @@ struct CombinedUploadEvidenceDetailView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 HStack {
-                    Text("监控后上传：\(bytes(automatic.uploadedBytes))")
+                    Text("监控后上传：\(AutomaticHTTPSRecord.displayBytes(automatic.uploadedBytes))")
                         .font(.caption.monospacedDigit())
                     Spacer()
                     Text("已识别 \(automatic.latestFlows.count) 条连接")
@@ -114,9 +114,9 @@ struct CombinedUploadEvidenceDetailView: View {
                             Spacer(minLength: 4)
                             Text("PID \(flow.pid)")
                                 .foregroundStyle(.secondary)
-                            Text("↑ \(bytes(flow.uploadedBytes))")
+                            Text("↑ \(AutomaticHTTPSRecord.displayBytes(flow.uploadedBytes))")
                                 .monospacedDigit()
-                            Text("↓ \(bytes(flow.downloadedBytes))")
+                            Text("↓ \(AutomaticHTTPSRecord.displayBytes(flow.downloadedBytes))")
                                 .monospacedDigit()
                         }
                         .font(.caption2)
@@ -135,7 +135,4 @@ struct CombinedUploadEvidenceDetailView: View {
         .padding(.top, 8)
     }
 
-    private func bytes(_ value: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .file)
-    }
 }

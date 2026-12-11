@@ -33,7 +33,7 @@ final class PacketCaptureManager {
     private var packetTextLog: URL?
     private var packetTextOffset: UInt64 = 0
     private var packetAccumulator = PacketLineAccumulator()
-    private var capturePID: pid_t?
+    private var captureLease: CaptureChildOperations.Lease?
     private var session = CaptureSessionControl()
     private var startupTimedOut = false
     private let child: CaptureChildOperations
@@ -83,7 +83,7 @@ final class PacketCaptureManager {
     }
 
     var canRequestStop: Bool {
-        isBusy && (!session.stopRequested || (capturePID != nil && !session.stopDelivered))
+        isBusy && (!session.stopRequested || (captureLease != nil && !session.stopDelivered))
     }
 
     /// A prepared connection monitor has no privileged packet capture yet.
@@ -262,8 +262,8 @@ final class PacketCaptureManager {
     // Called after the authorization receipt is validated. Registration and
     // observation precede all stop signals, including startup-timeout cleanup.
     func didStartChild(_ pid: pid_t, textLog: URL) {
-        guard state == .authorizing || state == .stopping, capturePID == nil else { return }
-        capturePID = pid
+        guard state == .authorizing || state == .stopping, captureLease == nil else { return }
+        captureLease = child.register(pid)
         packetTextLog = textLog
         beganAt = child.now()
         state = .starting
@@ -279,12 +279,12 @@ final class PacketCaptureManager {
         guard isBusy else { return }
         session.requestStop()
         state = .stopping
-        guard let pid = capturePID, !session.stopDelivered else { return }
-        switch child.interrupt(pid) {
+        guard let lease = captureLease, !session.stopDelivered else { return }
+        switch child.interrupt(lease) {
         case .noLongerOwned:
             timer?.invalidate()
             timer = nil
-            capturePID = nil
+            captureLease = nil
             state = startupTimedOut || captureFile() == nil ? .failed : .completed
             if !startupTimedOut { lastError = "抓包进程已退出或身份已变化，未发送停止信号" }
             readCapturedPackets()
@@ -340,8 +340,8 @@ final class PacketCaptureManager {
         if state == .starting, file != nil {
             state = .capturing
         }
-        if let pid = capturePID, child.exited(pid) {
-            capturePID = nil
+        if let lease = captureLease, child.exited(lease) {
+            captureLease = nil
             timer?.invalidate()
             timer = nil
             state = startupTimedOut || file == nil ? .failed : .completed
@@ -417,7 +417,7 @@ final class PacketCaptureManager {
         readingPackets = false
         timer?.invalidate()
         timer = nil
-        capturePID = nil
+        captureLease = nil
         if let packetTextLog {
             try? FileManager.default.removeItem(at: packetTextLog)
             self.packetTextLog = nil

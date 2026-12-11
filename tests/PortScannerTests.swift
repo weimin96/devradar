@@ -7,6 +7,38 @@ struct PortScannerTests {
             guard condition() else { throw NSError(domain: "PortScannerChecks", code: 1, userInfo: [NSLocalizedDescriptionKey: label]) }
         }
 
+        func listing(_ status: Int32, _ output: String, _ error: String = "", timeout: Bool = false, truncated: Bool = false) -> ProjectCommandResult {
+            .init(output: Data(output.utf8), errorOutput: Data(error.utf8), exitCode: status, cancelled: false, timedOut: timeout, truncated: truncated)
+        }
+        let noMatches = try PortScanner.listeners(listing(1, ""), excludingPIDs: [])
+        try check(noMatches.isEmpty, "lsof no-match is authoritative empty")
+        for failed in [listing(1, "", "permission denied"), listing(0, "", timeout: true), listing(0, "", truncated: true),
+                       listing(3, ""), listing(0, "p5\nctest\nnmalformed")] {
+            var rejected = false
+            do { _ = try PortScanner.listeners(failed, excludingPIDs: []) } catch { rejected = true }
+            try check(rejected, "incomplete scan is never an empty list")
+        }
+        let record = "p10\ncperson one\ntIPv4\nn127.0.0.1:4321\ntIPv6\nn[::1]:4321\np11\ncother\ntIPv4\nn192.0.2.1:4321\n"
+        let local = try PortScanner.listeners(listing(0, record), excludingPIDs: [])
+        try check(local.count == 2 && local.contains { $0.pid == 10 && $0.processName == "person one" && $0.allowsLoopbackProbe }
+                  && local.contains { $0.pid == 11 && !$0.allowsLoopbackProbe }, "same port/different PID survives; dual-stack rows coalesce")
+        let c1 = String(repeating: "a", count: 64), c2 = String(repeating: "b", count: 64)
+        func container(_ id: String, _ hosts: [String]) -> [String: Any] {
+            ["Id": id, "Name": "/test", "Config": [:], "NetworkSettings": ["Ports": ["80/tcp": hosts.map { ["HostIp": $0, "HostPort": "4321"] }]]]
+        }
+        let docker = try PortScanner.parseDockerPorts(JSONSerialization.data(withJSONObject: [container(c1, ["127.0.0.1", "::1"]), container(c2, ["192.0.2.1"])]))
+        try check(docker.count == 2 && docker.contains { $0.containerID == c1 && $0.allowsLoopbackProbe }
+                  && docker.contains { $0.containerID == c2 && !$0.allowsLoopbackProbe }, "Docker may publish one port for different owners")
+        try check(!PortScanner.isDockerPortForwarder("/usr/bin/node") && PortScanner.isDockerPortForwarder("/Applications/Docker.app/Contents/MacOS/com.docker.backend"),
+                  "a same-number host listener is not itself a Docker port forwarder")
+        for host in ["unix:///tmp/fixture.sock", "tcp://127.0.0.1:2375", "tcp://[::1]:2376"] {
+            try check(PortScanner.isLocalDockerHost(host), "explicit local Docker engine")
+        }
+        for host in ["unix://remote/tmp/sock", "ssh://machine", "tcp://192.0.2.1:2375", "tcp://127.0.0.1:0"] {
+            try check(!PortScanner.isLocalDockerHost(host), "remote or ambiguous engine must not be used")
+        }
+        try check(ProcessIdentity.read(pid: Int.max) == nil && ProcessIdentity.read(pid: -1) == nil,
+                  "invalid PID is rejected before conversion to Darwin pid_t")
         let repository = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".devradar-port-checks-\(UUID().uuidString)/产品/model-manager")
         let backend = repository.appendingPathComponent("backend")
@@ -71,6 +103,7 @@ struct PortScannerTests {
                   "不同监听端口必须使用不同行标识")
         let stale = ProcessIdentity(executable: identity.executable, startedAtSeconds: identity.startedAtSeconds + 1,
                                     startedAtMicroseconds: identity.startedAtMicroseconds)
+        try check(firstSnapshot.id != snapshot(pid: pid, port: number, identity: stale).id, "reused PID gets a new row identity")
         for port in [snapshot(pid: pid, port: number, identity: nil),
                      snapshot(pid: pid, port: number, identity: stale),
                      snapshot(pid: pid, port: number == 65535 ? 65534 : number + 1, identity: identity)] {

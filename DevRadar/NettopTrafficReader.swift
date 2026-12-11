@@ -63,14 +63,44 @@ nonisolated struct NettopFrameStream {
     }
 }
 
+/// Queue-local retry budget. A child that only prints its initial counters
+/// or one transient frame is not recovered: require three consecutive rate frames.
+nonisolated struct NettopRestartBudget {
+    private let delays: [TimeInterval]
+    private var used = 0
+    private var healthyFrames = 0
+
+    init(delays: [TimeInterval] = [1, 2, 4, 8]) {
+        self.delays = delays
+    }
+
+    mutating func nextDelay() -> TimeInterval? {
+        healthyFrames = 0
+        guard used < delays.count else { return nil }
+        defer { used += 1 }
+        return delays[used]
+    }
+
+    mutating func deliveredFrame(hasCounters: @autoclosure () -> Bool) {
+        guard used > 0 else { return }
+        guard hasCounters() else { healthyFrames = 0; return }
+        healthyFrames += 1
+        if healthyFrames == 3 { reset() }
+    }
+
+    mutating func reset() { used = 0; healthyFrames = 0 }
+}
+
 nonisolated final class NettopTrafficReader: @unchecked Sendable {
     var onFrame: ((NettopFrame) -> Void)?
     var onFailure: ((String) -> Void)?
 
+    private let hasUsableCounters: ([String]) -> Bool
     private let makeProcess: () -> Process
     private let queue: DispatchQueue
     // Mutable child/stream state below is owned exclusively by queue.
     private var run: UUID?
+    private var restartBudget: NettopRestartBudget
     private var process: Process?
     private var stdinPipe: Pipe?
     private var stdoutPipe: Pipe?
@@ -80,7 +110,23 @@ nonisolated final class NettopTrafficReader: @unchecked Sendable {
 
     init(interval: Int, externalOnly: Bool = false,
          queue: DispatchQueue = DispatchQueue(label: "devradar.network.nettop", qos: .utility),
+         restartBudget: NettopRestartBudget = NettopRestartBudget(),
          makeProcess: (() -> Process)? = nil) {
+        self.restartBudget = restartBudget
+        hasUsableCounters = { lines in
+            if !externalOnly {
+                // A good row next to a malformed one isn't a healthy primary frame.
+                var fresh = NettopPrimaryLedger()
+                return (try? fresh.accept(lines, interval: interval)?.rows.isEmpty) == false
+            }
+            return lines.contains { line in
+                let fields = line.split(separator: ",", omittingEmptySubsequences: false)
+                guard fields.count >= 3, !fields[0].contains("<->"),
+                      let dot = fields[0].lastIndex(of: "."), dot != fields[0].startIndex,
+                      let pid = Int32(fields[0][fields[0].index(after: dot)...]), pid > 0 else { return false }
+                return UInt64(fields[1]) != nil && UInt64(fields[2]) != nil
+            }
+        }
         self.queue = queue
         self.makeProcess = makeProcess ?? {
             let task = Process()
@@ -95,6 +141,7 @@ nonisolated final class NettopTrafficReader: @unchecked Sendable {
         queue.async { [self] in
             guard run == nil else { return }
             let id = UUID()
+            restartBudget.reset()
             run = id
             spawn(run: id)
         }
@@ -126,21 +173,22 @@ nonisolated final class NettopTrafficReader: @unchecked Sendable {
             guard !data.isEmpty, let self else { return }
             self.queue.async { [self] in
                 guard let batch = self.frames.receive(data, at: arrivedAt, uptime: uptime, stream: child) else { return }
-                if let frame = batch.prior { self.onFrame?(frame) }
+                if let frame = batch.prior { self.deliver(frame) }
                 self.flushWork?.cancel()
                 let work = DispatchWorkItem { [weak self] in
                     guard let self, let frame = self.frames.flush(stream: child, ticket: batch.ticket) else { return }
-                    self.onFrame?(frame)
+                    self.deliver(frame)
                 }
                 self.flushWork = work
                 self.queue.asyncAfter(deadline: .now() + NettopFrameStream.debounce, execute: work)
             }
         }
-        task.terminationHandler = { [weak self] _ in
+        task.terminationHandler = { [weak self] stopped in
+            let status = stopped.terminationStatus
             self?.queue.async { [weak self] in
                 guard let self, self.frames.id == child else { return }
                 self.cleanup()
-                self.scheduleRestart(run: id)
+                self.scheduleRestart(run: id, reason: "网络采样子进程已退出（状态 \(status)）")
             }
         }
         do {
@@ -148,13 +196,26 @@ nonisolated final class NettopTrafficReader: @unchecked Sendable {
             process = task
         } catch {
             cleanup()
-            onFailure?("无法启动网络监控：\(error.localizedDescription)")
-            scheduleRestart(run: id)
+            scheduleRestart(run: id, reason: "无法启动网络监控：\(error.localizedDescription)")
         }
     }
 
-    private func scheduleRestart(run id: UUID) {
-        queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.spawn(run: id) }
+    private func deliver(_ frame: NettopFrame) {
+        // Only inspect rows while recovering. Banners or bad rows alone do
+        // not make a repeatedly failing child healthy.
+        restartBudget.deliveredFrame(hasCounters: hasUsableCounters(frame.lines))
+        onFrame?(frame)
+    }
+
+    private func scheduleRestart(run id: UUID, reason: String) {
+        guard run == id else { return }
+        guard let delay = restartBudget.nextDelay() else {
+            run = nil
+            onFailure?("\(reason)。已停止自动重试，重新打开网络监控页面可重试。")
+            return
+        }
+        onFailure?("\(reason)，\(delay.formatted()) 秒后重试。")
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.spawn(run: id) }
     }
 
     private func cleanup() {
@@ -165,36 +226,105 @@ nonisolated final class NettopTrafficReader: @unchecked Sendable {
     }
 }
 
-nonisolated enum NettopProcessRow {
-    static func parse(_ line: String, interval: Int) -> (
-        pid: Int,
-        name: String,
-        download: Int,
-        upload: Int,
-        downloadDelta: Int,
-        uploadDelta: Int
-    )? {
-        guard interval > 0 else { return nil }
-        let columns = line.split(separator: ",", omittingEmptySubsequences: false)
-        guard columns.count >= 3 else { return nil }
+/// A process delta is unsigned, its displayed rate must fit the signed UI model,
+/// and its PID must round-trip through Darwin pid_t. Headers/banners are not rows.
+nonisolated struct NettopProcessRow: Equatable {
+    let pid: Int
+    let name: String
+    var download: Int
+    var upload: Int
+    var downloadDelta: UInt64
+    var uploadDelta: UInt64
 
-        let processField = String(columns[0]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !processField.isEmpty, !processField.contains("<->") else { return nil }
-
-        let processParts = processField.split(separator: ".", omittingEmptySubsequences: false)
-        guard processParts.count >= 2,
-              let pid = Int(processParts.last ?? ""),
-              pid > 0 else {
-            return nil
+    fileprivate static func classify(_ line: String, interval: Int) throws -> Input {
+        let fields = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: ",", omittingEmptySubsequences: false)
+        guard let first = fields.first else { return .noise }
+        let process = first.trimmingCharacters(in: .whitespaces)
+        if process.isEmpty {
+            guard fields.dropFirst().contains(where: { !$0.isEmpty }) else { return .noise }
+            guard fields.count >= 3, fields[1] == "bytes_in", fields[2] == "bytes_out" else {
+                throw NettopPrimaryLedger.Fault.layout
+            }
+            return .header
         }
+        guard !process.contains("<->"), let dot = process.lastIndex(of: "."), dot != process.startIndex else { return .noise }
+        let suffix = process[process.index(after: dot)...]
+        guard !suffix.isEmpty, suffix.utf8.allSatisfy({ (48...57).contains($0) }) else { return .noise }
+        guard let id = Int32(suffix) else { throw NettopPrimaryLedger.Fault.pid }
+        guard id > 0 else { return .noise } // kernel PID zero is not a user process
+        let pid = Int(id)
+        guard fields.count >= 3, let incoming = UInt64(fields[1]), let outgoing = UInt64(fields[2]) else {
+            throw NettopPrimaryLedger.Fault.counter(pid)
+        }
+        guard let down = Int(exactly: incoming / UInt64(interval)), let up = Int(exactly: outgoing / UInt64(interval)) else {
+            throw NettopPrimaryLedger.Fault.range
+        }
+        return .row(Self(pid: pid, name: String(process[..<dot]), download: down, upload: up,
+                         downloadDelta: incoming, uploadDelta: outgoing))
+    }
+    fileprivate enum Input { case noise, header, row(NettopProcessRow) }
+}
 
-        let name = processParts.dropLast().joined(separator: ".")
-        guard !name.isEmpty else { return nil }
+/// One accepted frame is published in full or not at all. Bound all raw incoming
+/// and outgoing bytes since the last counter reset, so no downstream PID/app
+/// subset can overflow UInt64, even across accepted frames. Queue-owned.
+nonisolated struct NettopPrimaryLedger {
+    enum Fault: LocalizedError, Equatable {
+        case interval, layout, pid, counter(Int), conflictingNames(Int), range, lifetime
+        var errorDescription: String? {
+            let reason: String
+            switch self {
+            case .interval: reason = "采样间隔无效"
+            case .layout: reason = "采样列顺序不匹配"
+            case .pid: reason = "PID 超出系统范围"
+            case .counter(let pid): reason = "进程 \(pid) 的字节计数无效"
+            case .conflictingNames(let pid): reason = "同一帧内进程 \(pid) 名称冲突"
+            case .range: reason = "帧计数或速率超出范围"
+            case .lifetime: reason = "本次监控累计字节超出范围"
+            }
+            return "主流量采样：\(reason)，已忽略整帧。"
+        }
+    }
+    struct Frame: Equatable {
+        fileprivate(set) var rows: [Int: NettopProcessRow] = [:]
+        fileprivate(set) var totalDownload = 0
+        fileprivate(set) var totalUpload = 0
+    }
+    private(set) var acceptedDownload: UInt64 = 0
+    private(set) var acceptedUpload: UInt64 = 0
 
-        let downloadDelta = max(0, Int(columns[1]) ?? 0)
-        let uploadDelta = max(0, Int(columns[2]) ?? 0)
-        let download = downloadDelta / interval
-        let upload = uploadDelta / interval
-        return (pid, name, download, upload, downloadDelta, uploadDelta)
+    mutating func accept(_ lines: [String], interval: Int) throws -> Frame? {
+        guard interval > 0 else { throw Fault.interval }
+        func add<T: FixedWidthInteger>(_ a: T, _ b: T, _ fault: Fault = .range) throws -> T {
+            let sum = a.addingReportingOverflow(b)
+            guard !sum.overflow else { throw fault }
+            return sum.partialValue
+        }
+        var frame = Frame(), hasInput = false
+        var nextDownload = acceptedDownload, nextUpload = acceptedUpload
+        for line in lines {
+            switch try NettopProcessRow.classify(line, interval: interval) {
+            case .noise: continue
+            case .header: hasInput = true
+            case .row(var row):
+                hasInput = true
+                frame.totalDownload = try add(frame.totalDownload, row.download)
+                frame.totalUpload = try add(frame.totalUpload, row.upload)
+                nextDownload = try add(nextDownload, row.downloadDelta, .lifetime)
+                nextUpload = try add(nextUpload, row.uploadDelta, .lifetime)
+                if let prev = frame.rows[row.pid] {
+                    guard prev.name == row.name else { throw Fault.conflictingNames(row.pid) }
+                    // All quantities are nonnegative and the whole-frame/lifetime
+                    // bounds above cover even repeated rows for the same PID.
+                    row.download += prev.download; row.upload += prev.upload
+                    row.downloadDelta += prev.downloadDelta; row.uploadDelta += prev.uploadDelta
+                }
+                frame.rows[row.pid] = row
+            }
+        }
+        guard hasInput else { return nil }
+        acceptedDownload = nextDownload; acceptedUpload = nextUpload
+        return frame
     }
 }

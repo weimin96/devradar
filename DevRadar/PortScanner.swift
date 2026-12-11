@@ -16,6 +16,9 @@ public struct PortInfo: Identifiable, Hashable, Sendable {
         if let containerID {
             return "container:\(containerID):\(port)"
         }
+        if let identity = processIdentity {
+            return "pid:\(pid):\(identity.startedAtSeconds).\(identity.startedAtMicroseconds):\(port)"
+        }
         return "pid:\(pid):\(port)"
     }
     public let port: Int
@@ -36,6 +39,7 @@ public struct PortInfo: Identifiable, Hashable, Sendable {
     public let memoryBytes: UInt64?
     public let uptimeSeconds: Int?
     public var processIdentity: ProcessIdentity? = nil
+    var allowsLoopbackProbe = true
 
     public var isDevelopmentService: Bool {
         projectDirectory != nil || containerID != nil
@@ -125,11 +129,12 @@ public struct ProcessIdentity: Hashable, Sendable {
     let startedAtMicroseconds: UInt64
 
     static func read(pid: Int) -> Self? {
+        guard let processID = Int32(exactly: pid), processID > 0 else { return nil }
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(Int32(pid), PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        guard proc_pidinfo(processID, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
         var path = [CChar](repeating: 0, count: 4096)
-        guard proc_pidpath(Int32(pid), &path, UInt32(path.count)) > 0 else { return nil }
+        guard proc_pidpath(processID, &path, UInt32(path.count)) > 0 else { return nil }
         return Self(executable: String(cString: path), startedAtSeconds: info.pbi_start_tvsec,
                     startedAtMicroseconds: info.pbi_start_tvusec)
     }
@@ -166,7 +171,9 @@ public final class PortScanner: @unchecked Sendable {
         let uptimeSeconds: Int?
     }
 
-    private struct DockerPortSnapshot {
+    struct DockerPortSnapshot {
+        let port: Int
+        var allowsLoopbackProbe: Bool
         let containerID: String
         let containerName: String
         let composeProject: String?
@@ -211,9 +218,11 @@ public final class PortScanner: @unchecked Sendable {
 
     private struct DockerPortBinding: Decodable {
         let hostPort: String
+        let hostIP: String?
 
         enum CodingKeys: String, CodingKey {
             case hostPort = "HostPort"
+            case hostIP = "HostIp"
         }
     }
 
@@ -231,190 +240,209 @@ public final class PortScanner: @unchecked Sendable {
 
     public init() {}
 
-    public func fetchPorts(includeAll: Bool = false, excludingPIDs: Set<Int> = []) -> [PortInfo] {
-        fetchPorts(includeAll: includeAll, excludingPIDs: excludingPIDs, localPIDs: nil)
+    struct Scan {
+        let ports: [PortInfo]
+        var dockerUnavailable = false
     }
 
-    // A targeted host scan narrows lsof itself. Unlike the normal discovery path it
-    // must never enumerate unrelated listeners or query the Docker daemon.
-    func fetchPorts(includeAll: Bool = false, excludingPIDs: Set<Int> = [], localPIDs: Set<Int>?) -> [PortInfo] {
+    struct ListenerKey: Hashable {
+        let pid: Int
+        let port: Int
+    }
+
+    struct Listener {
+        let port: Int
+        let processName: String
+        let pid: Int
+        var allowsLoopbackProbe: Bool
+    }
+
+    // lsof exits 1 with no diagnostics when a scoped selection finds no sockets.
+    // An execution error, incomplete output or malformed record is not an empty scan.
+    static func listeners(_ result: ProjectCommandResult, excludingPIDs: Set<Int>) throws -> [Listener] {
+        if result.exitCode == 1 && !result.cancelled && !result.timedOut && !result.truncated &&
+            result.output.isEmpty && result.errorOutput.isEmpty { return [] }
+        let output = try result.checked()
+        guard result.errorOutput.isEmpty else { throw PortScannerError.commandFailed("无法完整读取端口列表") }
+        var pid: Int?, name: String?, family: Substring?
+        var records: [ListenerKey: Listener] = [:]
+        var sawEndpoint = false
+        for line in String(decoding: output, as: UTF8.self).split(separator: "\n") {
+            switch line.first {
+            case "p": pid = Int(line.dropFirst()); name = nil; family = nil
+            case "c": name = String(line.dropFirst())
+            case "t": family = line.dropFirst()
+            case "n":
+                let address = line.dropFirst()
+                guard let pid, pid > 0, let name, let colon = address.lastIndex(of: ":"),
+                      let port = Int(address[address.index(after: colon)...]), (1...65535).contains(port)
+                else { throw PortScannerError.commandFailed("无法识别监听端口记录") }
+                sawEndpoint = true
+                guard !excludingPIDs.contains(pid) else { continue }
+                let ip = address[..<colon]
+                let loopback = ip == "127.0.0.1" || ((ip == "*" || ip == "0.0.0.0") && family == "IPv4")
+                let key = ListenerKey(pid: pid, port: port)
+                records[key] = Listener(port: port, processName: name, pid: pid,
+                    allowsLoopbackProbe: loopback || records[key]?.allowsLoopbackProbe == true)
+            default: break
+            }
+        }
+        guard sawEndpoint else { throw PortScannerError.commandFailed("端口扫描缺少监听记录") }
+        return Array(records.values)
+    }
+
+    public func fetchPorts(includeAll: Bool = false, excludingPIDs: Set<Int> = []) throws -> [PortInfo] {
+        let result = try discoverPorts(includeAll: includeAll, excludingPIDs: excludingPIDs)
+        guard !result.dockerUnavailable else { throw PortScannerError.commandFailed("无法读取 Docker 端口列表") }
+        return result.ports
+    }
+
+    // A scoped host scan must never enumerate unrelated listeners or query Docker.
+    func fetchPorts(includeAll: Bool = false, excludingPIDs: Set<Int> = [], localPIDs: Set<Int>) throws -> [PortInfo] {
+        try discoverPorts(includeAll: includeAll, excludingPIDs: excludingPIDs, localPIDs: localPIDs).ports
+    }
+
+    func discoverPorts(includeAll: Bool, excludingPIDs: Set<Int>, localPIDs: Set<Int>? = nil) throws -> Scan {
         var selectors = ["-a", "-u", NSUserName()]
         if let localPIDs {
-            guard !localPIDs.isEmpty, localPIDs.allSatisfy({ $0 > 0 }) else { return [] }
+            guard localPIDs.allSatisfy({ $0 > 0 && Int32(exactly: $0) != nil }) else {
+                throw PortScannerError.commandFailed("无效的进程标识")
+            }
+            guard !localPIDs.isEmpty else { return Scan(ports: []) }
             selectors += ["-p", localPIDs.sorted().map(String.init).joined(separator: ",")]
         }
-        let task = Process()
-        let pipe = Pipe()
-
-        task.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        task.arguments = selectors + ["-iTCP", "-sTCP:LISTEN", "-n", "-P"]
-        task.standardOutput = pipe
-        task.standardError = FileHandle.nullDevice
-
-        do {
-            try task.run()
-
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-
-            let output = String(decoding: data, as: UTF8.self)
-
-            let lines = output.components(separatedBy: "\n").dropFirst()
-            var seen = Set<Int>()
-            var rawPorts: [(port: Int, processName: String, pid: Int)] = []
-
-            for line in lines {
-                let columns = line.split(separator: " ", omittingEmptySubsequences: true)
-                guard columns.count >= 9 else { continue }
-
-                let processName = String(columns[0])
-                let pid = Int(columns[1]) ?? 0
-                let nameField = String(columns[8])
-
-                guard pid > 0, !excludingPIDs.contains(pid) else { continue }
-
-                if let colonIndex = nameField.lastIndex(of: ":") {
-                    let portStr = nameField[nameField.index(after: colonIndex)...]
-                    if let port = Int(portStr), !seen.contains(port) {
-                        seen.insert(port)
-                        rawPorts.append((port, processName, pid))
-                    }
-                }
-            }
-
-            let dockerPorts = localPIDs == nil ? Self.dockerPortSnapshots() : [:]
-            let regularRawPorts = rawPorts.filter { dockerPorts[$0.port] == nil }
-            let pids = Array(Set(regularRawPorts.map(\.pid)))
-            let directories = Self.workingDirectories(for: pids)
-            let snapshots = Self.processSnapshots(for: pids)
-
-            var results = regularRawPorts.map { raw in
-                let directory = directories[raw.pid]
-                let projectDirectory = Self.projectDirectory(from: directory)
-                let projectRootDirectory = Self.projectRootDirectory(from: projectDirectory)
-                let snapshot = snapshots[raw.pid]
-                let serviceName = Self.springBootServiceName(
-                    command: snapshot?.command,
-                    projectDirectory: projectDirectory
-                )
-                return PortInfo(
-                    port: raw.port,
-                    processName: raw.processName,
-                    pid: raw.pid,
-                    directory: directory,
-                    command: snapshot?.command,
-                    executable: Self.executablePath(for: raw.pid),
-                    projectDirectory: projectDirectory,
-                    projectRootDirectory: projectRootDirectory,
-                    projectName: Self.projectName(for: projectRootDirectory),
-                    serviceName: serviceName,
-                    containerID: nil,
-                    containerName: nil,
-                    composeProject: nil,
-                    composeService: nil,
-                    cpuPercent: snapshot?.cpuPercent,
-                    memoryBytes: snapshot?.memoryBytes,
-                    uptimeSeconds: snapshot?.uptimeSeconds,
-                    processIdentity: ProcessIdentity.read(pid: raw.pid)
-                )
-            }
-
-            results.append(contentsOf: dockerPorts.map { port, docker in
-                PortInfo(
-                    port: port,
-                    processName: "docker",
-                    pid: 0,
-                    directory: docker.projectDirectory,
-                    command: docker.command,
-                    executable: nil,
-                    projectDirectory: docker.projectDirectory,
-                    projectRootDirectory: docker.projectDirectory,
-                    projectName: docker.composeProject ?? docker.containerName,
-                    serviceName: docker.composeService ?? docker.containerName,
-                    containerID: docker.containerID,
-                    containerName: docker.containerName,
-                    composeProject: docker.composeProject,
-                    composeService: docker.composeService,
-                    cpuPercent: nil,
-                    memoryBytes: nil,
-                    uptimeSeconds: nil
-                )
-            })
-
-            if !includeAll {
-                results = results.filter(\.isDevelopmentService)
-            }
-
-            return results.sorted { a, b in
-                if (a.projectDirectory != nil) != (b.projectDirectory != nil) {
-                    return a.projectDirectory != nil
-                }
-                if a.projectName != b.projectName {
-                    return (a.projectName ?? "") < (b.projectName ?? "")
-                }
-                return a.port < b.port
-            }
-        } catch {
-            return []
+        let listing = try ProjectCommand.run(executable: "/usr/sbin/lsof",
+            arguments: selectors + ["-iTCP", "-sTCP:LISTEN", "-n", "-P", "-Fpcnt"], directory: "/", timeout: 10)
+        let rawPorts = try Self.listeners(listing, excludingPIDs: excludingPIDs)
+        let dockerPorts = localPIDs == nil ? Self.dockerPortSnapshots() : []
+        let published = Set((dockerPorts ?? []).map(\.port))
+        let pids = Array(Set(rawPorts.map(\.pid)))
+        let identities = Dictionary(uniqueKeysWithValues: pids.compactMap { pid in
+            ProcessIdentity.read(pid: pid).map { (pid, $0) }
+        })
+        // Docker Desktop's forwarding process is not the container. Keep independent local
+        // sockets even when another interface publishes the same number through Docker.
+        let regularRawPorts = rawPorts.filter { row in
+            guard published.contains(row.port), let executable = identities[row.pid]?.executable else { return true }
+            return !Self.isDockerPortForwarder(executable)
         }
+        let directories = Self.workingDirectories(for: pids)
+        let snapshots = Self.processSnapshots(for: pids)
+
+        var results = regularRawPorts.compactMap { raw -> PortInfo? in
+            let identity = identities[raw.pid]
+            guard ProcessIdentity.read(pid: raw.pid) == identity else { return nil }
+            let directory = directories[raw.pid]
+            let projectDirectory = Self.projectDirectory(from: directory)
+            let projectRootDirectory = Self.projectRootDirectory(from: projectDirectory)
+            let snapshot = snapshots[raw.pid]
+            let serviceName = Self.springBootServiceName(
+                command: snapshot?.command,
+                projectDirectory: projectDirectory
+            )
+            return PortInfo(
+                port: raw.port,
+                processName: raw.processName,
+                pid: raw.pid,
+                directory: directory,
+                command: snapshot?.command,
+                executable: identity?.executable,
+                projectDirectory: projectDirectory,
+                projectRootDirectory: projectRootDirectory,
+                projectName: Self.projectName(for: projectRootDirectory),
+                serviceName: serviceName,
+                containerID: nil,
+                containerName: nil,
+                composeProject: nil,
+                composeService: nil,
+                cpuPercent: snapshot?.cpuPercent,
+                memoryBytes: snapshot?.memoryBytes,
+                uptimeSeconds: snapshot?.uptimeSeconds,
+                processIdentity: identity,
+                allowsLoopbackProbe: raw.allowsLoopbackProbe
+            )
+        }
+
+        results.append(contentsOf: (dockerPorts ?? []).map { docker in
+            PortInfo(
+                port: docker.port,
+                processName: "docker",
+                pid: 0,
+                directory: docker.projectDirectory,
+                command: docker.command,
+                executable: nil,
+                projectDirectory: docker.projectDirectory,
+                projectRootDirectory: docker.projectDirectory,
+                projectName: docker.composeProject ?? docker.containerName,
+                serviceName: docker.composeService ?? docker.containerName,
+                containerID: docker.containerID,
+                containerName: docker.containerName,
+                composeProject: docker.composeProject,
+                composeService: docker.composeService,
+                cpuPercent: nil,
+                memoryBytes: nil,
+                uptimeSeconds: nil, allowsLoopbackProbe: docker.allowsLoopbackProbe
+            )
+        })
+
+        if !includeAll {
+            results = results.filter(\.isDevelopmentService)
+        }
+
+        let sorted = results.sorted { a, b in
+            if (a.projectDirectory != nil) != (b.projectDirectory != nil) {
+                return a.projectDirectory != nil
+            }
+            if a.projectName != b.projectName {
+                return (a.projectName ?? "") < (b.projectName ?? "")
+            }
+            return a.port == b.port ? a.id < b.id : a.port < b.port
+        }
+        return Scan(ports: sorted, dockerUnavailable: dockerPorts == nil)
     }
 
     public func stop(_ port: PortInfo, mode: ProcessStopMode) throws {
         if let containerID = port.containerID {
-            try Self.stopDockerContainer(containerID, force: mode == .force)
+            try Self.stopDockerContainer(containerID, port: port.port, force: mode == .force)
             return
         }
 
-        guard port.pid > 0 else {
-            throw PortScannerError.commandFailed("没有可停止的宿主进程")
-        }
-
-        guard let identity = port.processIdentity,
-              ProcessIdentity.read(pid: port.pid) == identity,
-              port.executable == identity.executable else {
-            throw PortScannerError.commandFailed("进程身份已变化或无法验证，请刷新端口列表")
-        }
-        let listening = Self.runCommand(executableURL: URL(fileURLWithPath: "/usr/sbin/lsof"),
-            arguments: ["-a", "-p", String(port.pid), "-iTCP:\(port.port)", "-sTCP:LISTEN", "-n", "-P", "-Fp"])
-        guard listening.status == 0,
-              listening.output.components(separatedBy: .newlines).contains("p\(port.pid)"),
-              ProcessIdentity.read(pid: port.pid) == identity else {
-            throw PortScannerError.commandFailed("端口归属已变化或无法验证，请刷新端口列表")
-        }
+        let identity = try Self.verifiedListener(port)
 
         if let pm2 = Self.pm2Process(for: port) {
-            guard ProcessIdentity.read(pid: port.pid) == identity else {
+            guard let expected = pm2.pmID, Self.pm2Process(for: port)?.pmID == expected,
+                  (try? Self.verifiedListener(port)) == identity else {
                 throw PortScannerError.commandFailed("进程身份已变化，请刷新端口列表")
             }
             try Self.stopPM2Process(pm2, port: port)
             return
         }
 
-        guard Self.processExists(port.pid) else {
-            throw PortScannerError.processNotFound(port.pid)
+        let target = TreeMember(pid: port.pid, identity: identity)
+        let signal = mode == .force ? SIGKILL : SIGTERM
+        let root = Self.treeRoot(of: target, project: port.projectDirectory, includeLaunchers: mode == .processTree)
+        _ = try Self.verifiedListener(port)
+        if mode == .processTree || root != target {
+            try Self.stopManagedTree(root, listener: port, signal: signal)
+        } else {
+            try Self.send(signal: signal, to: target)
         }
+    }
 
-        let managedRootPID = Self.managedTreeRoot(for: port)
-        let respawningSupervisorPID = Self.nodemonSupervisorPID(for: port)
-        guard ProcessIdentity.read(pid: port.pid) == identity else {
-            throw PortScannerError.commandFailed("进程身份已变化，请刷新端口列表")
+    // The same fail-closed ownership check protects both stop and command import.
+    static func verifiedListener(_ port: PortInfo) throws -> ProcessIdentity {
+        guard port.containerID == nil, port.pid > 1, (1...65535).contains(port.port),
+              let identity = port.processIdentity, port.executable == identity.executable,
+              ProcessIdentity.read(pid: port.pid) == identity else {
+            throw PortScannerError.commandFailed("进程身份已变化或无法验证，请刷新端口列表")
         }
-        switch mode {
-        case .terminate:
-            if let respawningSupervisorPID {
-                try Self.stopManagedTree(respawningSupervisorPID, signal: SIGTERM)
-            } else {
-                try Self.send(signal: SIGTERM, to: port.pid)
-            }
-        case .force:
-            if let respawningSupervisorPID {
-                try Self.stopManagedTree(respawningSupervisorPID, signal: SIGKILL)
-            } else {
-                try Self.send(signal: SIGKILL, to: port.pid)
-            }
-        case .processTree:
-            try Self.stopManagedTree(managedRootPID, signal: SIGTERM)
+        let listening = runCommand(executableURL: URL(fileURLWithPath: "/usr/sbin/lsof"),
+            arguments: ["-a", "-p", String(port.pid), "-iTCP:\(port.port)", "-sTCP:LISTEN", "-n", "-P", "-Fp"])
+        guard listening.status == 0, listening.output.split(separator: "\n").contains("p\(port.pid)"),
+              ProcessIdentity.read(pid: port.pid) == identity else {
+            throw PortScannerError.commandFailed("端口归属已变化或无法验证，请刷新端口列表")
         }
+        return identity
     }
 
     public static func isSystemPath(_ path: String) -> Bool {
@@ -701,24 +729,59 @@ public final class PortScanner: @unchecked Sendable {
         value.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
     }
 
-    private static func dockerPortSnapshots() -> [Int: DockerPortSnapshot] {
-        guard let dockerURL = dockerExecutableURL() else { return [:] }
+    static func isDockerPortForwarder(_ path: String) -> Bool {
+        ["com.docker.backend", "com.docker.vpnkit", "vpnkit"].contains(URL(fileURLWithPath: path).lastPathComponent)
+    }
 
-        let list = runCommand(executableURL: dockerURL, arguments: ["ps", "-q"])
-        guard list.status == 0 else { return [:] }
-
-        let ids = list.output.split(whereSeparator: { $0.isNewline }).map(String.init)
-        guard !ids.isEmpty else { return [:] }
-
-        let inspect = runCommand(executableURL: dockerURL, arguments: ["inspect"] + ids)
-        guard inspect.status == 0,
-              let data = inspect.output.data(using: .utf8),
-              let containers = try? JSONDecoder().decode([DockerInspect].self, from: data) else {
-            return [:]
+    // Never silently switch to a remote daemon selected by a Docker context.
+    private static func localDockerHost(_ docker: URL) -> String? {
+        let environment = ProcessInfo.processInfo.environment
+        let host: String
+        if environment["DOCKER_CONTEXT", default: ""].isEmpty, let configured = environment["DOCKER_HOST"], !configured.isEmpty {
+            host = configured
+        } else {
+            let info = runCommand(executableURL: docker, arguments: ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"])
+            guard info.status == 0 else { return nil }
+            host = info.output.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        return isLocalDockerHost(host) ? host : nil
+    }
 
-        var result: [Int: DockerPortSnapshot] = [:]
+    static func isLocalDockerHost(_ host: String) -> Bool {
+        guard host.rangeOfCharacter(from: .newlines) == nil,
+              let endpoint = URLComponents(string: host), endpoint.user == nil, endpoint.password == nil,
+              endpoint.query == nil, endpoint.fragment == nil else { return false }
+        if endpoint.scheme == "unix" {
+            return host.hasPrefix("unix:///") && (endpoint.host ?? "").isEmpty && endpoint.path.count > 1
+        }
+        return endpoint.scheme == "tcp" && ["127.0.0.1", "[::1]"].contains(endpoint.host ?? "")
+            && endpoint.path.isEmpty && (1...65535).contains(endpoint.port ?? 0)
+    }
+
+    // nil denotes unavailable (not zero containers); [] is authoritative.
+    private static func dockerPortSnapshots() -> [DockerPortSnapshot]? {
+        guard let dockerURL = dockerExecutableURL() else { return [] }
+        guard let host = localDockerHost(dockerURL) else { return nil }
+        let list = runCommand(executableURL: dockerURL, arguments: ["--host", host, "ps", "-q", "--no-trunc"])
+        guard list.status == 0 else { return nil }
+        let ids = list.output.split(whereSeparator: { $0.isNewline }).map(String.init)
+        guard !ids.isEmpty else { return [] }
+        guard ids.allSatisfy(isContainerID) else { return nil }
+        let inspect = runCommand(executableURL: dockerURL, arguments: ["--host", host, "inspect"] + ids)
+        guard inspect.status == 0 else { return nil }
+        return try? parseDockerPorts(Data(inspect.output.utf8))
+    }
+
+    nonisolated static func isContainerID(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    static func parseDockerPorts(_ data: Data) throws -> [DockerPortSnapshot] {
+        let containers = try JSONDecoder().decode([DockerInspect].self, from: data)
+        struct Binding: Hashable { let container: String; let port: Int }
+        var result: [Binding: DockerPortSnapshot] = [:]
         for container in containers {
+            guard isContainerID(container.id) else { throw PortScannerError.commandFailed("无效的 Docker 容器标识") }
             let labels = container.config.labels ?? [:]
             let composeProject = labels["com.docker.compose.project"]
             let composeService = labels["com.docker.compose.service"]
@@ -732,8 +795,11 @@ public final class PortScanner: @unchecked Sendable {
                 for (containerPort, bindings) in ports where containerPort.hasSuffix("/tcp") {
                     guard let bindings else { continue }
                     for binding in bindings {
-                        guard let hostPort = Int(binding.hostPort) else { continue }
-                        result[hostPort] = DockerPortSnapshot(
+                        guard let hostPort = Int(binding.hostPort), (1...65535).contains(hostPort) else { continue }
+                        let key = Binding(container: container.id, port: hostPort)
+                        let loopback = ["0.0.0.0", "127.0.0.1"].contains(binding.hostIP ?? "")
+                        result[key] = DockerPortSnapshot(
+                            port: hostPort, allowsLoopbackProbe: loopback || result[key]?.allowsLoopbackProbe == true,
                             containerID: container.id,
                             containerName: containerName,
                             composeProject: composeProject,
@@ -746,7 +812,7 @@ public final class PortScanner: @unchecked Sendable {
             }
         }
 
-        return result
+        return Array(result.values)
     }
 
     private static func dockerExecutableURL() -> URL? {
@@ -758,13 +824,22 @@ public final class PortScanner: @unchecked Sendable {
         return candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map(URL.init(fileURLWithPath:))
     }
 
-    private static func stopDockerContainer(_ containerID: String, force: Bool) throws {
+    private static func stopDockerContainer(_ containerID: String, port: Int, force: Bool) throws {
         guard let dockerURL = dockerExecutableURL() else {
             throw PortScannerError.commandFailed("未找到 Docker CLI")
         }
 
+        guard isContainerID(containerID), let host = localDockerHost(dockerURL) else {
+            throw PortScannerError.commandFailed("无法验证本机 Docker 容器")
+        }
+        let inspect = runCommand(executableURL: dockerURL, arguments: ["--host", host, "inspect", containerID])
+        guard inspect.status == 0,
+              let bindings = try? parseDockerPorts(Data(inspect.output.utf8)),
+              bindings.contains(where: { $0.containerID == containerID && $0.port == port }) else {
+            throw PortScannerError.commandFailed("Docker 端口归属已变化，请刷新端口列表")
+        }
         let command = force ? "kill" : "stop"
-        let result = runCommand(executableURL: dockerURL, arguments: [command, containerID])
+        let result = runCommand(executableURL: dockerURL, arguments: ["--host", host, command, containerID])
         guard result.status == 0 else {
             throw PortScannerError.commandFailed("Docker \(command) 失败：\(result.output.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
@@ -788,7 +863,7 @@ public final class PortScanner: @unchecked Sendable {
     }
 
     private static func pm2Process(for port: PortInfo) -> PM2Process? {
-        guard isPM2DaemonRunning(), let pm2URL = pm2ExecutableURL(projectDirectory: port.projectDirectory) else { return nil }
+        guard hasPM2Parent(port.pid), let pm2URL = pm2ExecutableURL(projectDirectory: port.projectDirectory) else { return nil }
         let environment = pm2Environment(pm2URL: pm2URL, nodeExecutable: port.executable)
 
         let result = runCommand(executableURL: pm2URL, arguments: ["jlist"], environment: environment)
@@ -833,12 +908,13 @@ public final class PortScanner: @unchecked Sendable {
         return environment
     }
 
-    private static func isPM2DaemonRunning() -> Bool {
-        let result = runCommand(
-            executableURL: URL(fileURLWithPath: "/usr/bin/pgrep"),
-            arguments: ["-f", "PM2.*Daemon"]
-        )
-        return result.status == 0 && !result.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    // Only look up PM2 for a process actually parented by its daemon. A system-wide
+    // match can select an unrelated daemon and executes project tooling unnecessarily.
+    private static func hasPM2Parent(_ pid: Int) -> Bool {
+        guard let parent = parentPID(of: pid), parent > 1, let executable = ProcessIdentity.read(pid: parent)?.executable,
+              ["node", "nodejs", "pm2", "bun"].contains(URL(fileURLWithPath: executable).lastPathComponent.lowercased()),
+              let command = processValue(pid: parent, field: "command")?.lowercased() else { return false }
+        return command.contains("pm2") && command.contains("daemon")
     }
 
     private static func pm2ExecutableURL(projectDirectory: String?) -> URL? {
@@ -901,6 +977,11 @@ public final class PortScanner: @unchecked Sendable {
         } catch {
             return nil
         }
+    }
+
+    static func currentCommand(for pid: Int) -> String? {
+        guard pid > 1, Int32(exactly: pid) != nil else { return nil }
+        return processSnapshots(for: [pid])[pid]?.command
     }
 
     private static func processSnapshots(for pids: [Int]) -> [Int: ProcessSnapshot] {
@@ -979,89 +1060,74 @@ public final class PortScanner: @unchecked Sendable {
         return days * 86_400 + hours * 3_600 + minutes * 60 + seconds
     }
 
-    private static func executablePath(for pid: Int) -> String? {
-        var buffer = [CChar](repeating: 0, count: 4096)
-        guard proc_pidpath(Int32(pid), &buffer, UInt32(buffer.count)) > 0 else { return nil }
-        return String(cString: buffer)
+    private struct TreeMember: Hashable {
+        let pid: Int
+        let identity: ProcessIdentity
+        var current: Bool { ProcessIdentity.read(pid: pid) == identity }
     }
 
-    private static func processExists(_ pid: Int) -> Bool {
-        kill(pid_t(pid), 0) == 0 || errno == EPERM
-    }
-
-    private static func send(signal: Int32, to pid: Int) throws {
-        guard kill(pid_t(pid), signal) == 0 else {
-            if errno == ESRCH {
-                throw PortScannerError.processNotFound(pid)
-            }
-            throw PortScannerError.signalFailed(pid: pid, signal: signal)
+    private static func send(signal: Int32, to member: TreeMember) throws {
+        guard member.pid > 1, let pid = pid_t(exactly: member.pid), member.current else {
+            throw PortScannerError.processNotFound(member.pid)
+        }
+        // macOS 14 has no supported generation-bound signal operation for arbitrary
+        // external processes. Never use process-group IDs or a newly sampled identity.
+        guard kill(pid, signal) == 0 else {
+            if errno == ESRCH { throw PortScannerError.processNotFound(member.pid) }
+            throw PortScannerError.signalFailed(pid: member.pid, signal: signal)
         }
     }
 
-    private static func managedTreeRoot(for port: PortInfo) -> Int {
-        guard let projectDirectory = port.projectDirectory else { return port.pid }
-
-        var currentPID = port.pid
-
+    private static func treeRoot(of target: TreeMember, project: String?, includeLaunchers: Bool) -> TreeMember {
+        guard let project else { return target }
+        var current = target
         for _ in 0..<8 {
-            guard let parentPID = parentPID(of: currentPID), parentPID > 1,
-                  let parentCommand = processValue(pid: parentPID, field: "command")?.lowercased(),
-                  isManagedLauncher(parentCommand),
-                  let parentDirectory = workingDirectory(for: parentPID),
-                  isInsideProject(parentDirectory, projectDirectory: projectDirectory) else {
-                break
+            guard current.current, let pid = parentPID(of: current.pid), pid > 1,
+                  let identity = ProcessIdentity.read(pid: pid),
+                  let directory = workingDirectory(for: pid), isInsideProject(directory, projectDirectory: project),
+                  let command = processValue(pid: pid, field: "command"),
+                  ProcessIdentity.read(pid: pid) == identity, parentPID(of: current.pid) == pid, current.current else { break }
+            let parent = TreeMember(pid: pid, identity: identity)
+            if includeLaunchers {
+                guard isManagedLauncher(command.lowercased()) else { break }
+            } else if command.split(whereSeparator: { $0.isWhitespace }).prefix(2).contains(where: {
+                ["nodemon", "nodemon.js"].contains(URL(fileURLWithPath: String($0)).lastPathComponent.lowercased())
+            }) {
+                return parent
             }
-            currentPID = parentPID
+            current = parent
         }
-
-        return currentPID
+        return includeLaunchers ? current : target
     }
 
-    private static func nodemonSupervisorPID(for port: PortInfo) -> Int? {
-        guard let projectDirectory = port.projectDirectory else { return nil }
-
-        var currentPID = port.pid
-        for _ in 0..<8 {
-            guard let parentPID = parentPID(of: currentPID), parentPID > 1,
-                  let parentCommand = processValue(pid: parentPID, field: "command"),
-                  let parentDirectory = workingDirectory(for: parentPID),
-                  isInsideProject(parentDirectory, projectDirectory: projectDirectory) else {
-                break
-            }
-
-            if parentCommand.lowercased().contains("nodemon") {
-                return parentPID
-            }
-            currentPID = parentPID
-        }
-
-        return nil
-    }
-
-    private static func stopManagedTree(_ rootPID: Int, signal: Int32) throws {
-        let descendants = descendants(of: rootPID).compactMap { pid in
-            ProcessIdentity.read(pid: pid).map { (pid: pid, identity: $0) }
-        }
-        guard let rootIdentity = ProcessIdentity.read(pid: rootPID) else {
-            throw PortScannerError.processNotFound(rootPID)
-        }
-
-        // Stop the supervisor/launcher first so nodemon/npm/pnpm cannot respawn a child
-        // while we are tearing down the rest of the tree.
-        if ProcessIdentity.read(pid: rootPID) == rootIdentity {
-            try send(signal: signal, to: rootPID)
-        }
-
-        if signal == SIGTERM {
-            Thread.sleep(forTimeInterval: 0.2)
-        }
-
-        for (pid, identity) in descendants.reversed() where ProcessIdentity.read(pid: pid) == identity {
-            do {
-                try send(signal: signal, to: pid)
-            } catch PortScannerError.processNotFound {
+    private static func stopManagedTree(_ root: TreeMember, listener: PortInfo, signal: Int32) throws {
+        var members: [TreeMember] = []
+        var seen: Set<TreeMember> = [root], pending = [root]
+        while let parent = pending.popLast() {
+            guard parent.current else {
+                if parent == root { throw PortScannerError.processNotFound(root.pid) }
                 continue
             }
+            for pid in childPIDs(of: parent.pid) {
+                guard pid > 1, let identity = ProcessIdentity.read(pid: pid),
+                      parentPID(of: pid) == parent.pid, parent.current, ProcessIdentity.read(pid: pid) == identity else { continue }
+                let child = TreeMember(pid: pid, identity: identity)
+                if seen.insert(child).inserted { members.append(child); pending.append(child) }
+            }
+        }
+        let identity = try verifiedListener(listener)
+        var selected = TreeMember(pid: listener.pid, identity: identity)
+        for _ in 0..<8 where selected != root {
+            guard selected.current, let pid = parentPID(of: selected.pid), pid > 1,
+                  let parent = seen.first(where: { $0.pid == pid && $0.current }) else { break }
+            selected = parent
+        }
+        guard selected == root else { throw PortScannerError.commandFailed("进程树归属已变化，请刷新端口列表") }
+        try send(signal: signal, to: root)
+        if signal == SIGTERM { Thread.sleep(forTimeInterval: 0.2) }
+        for member in members.reversed() {
+            do { try send(signal: signal, to: member) }
+            catch PortScannerError.processNotFound { continue }
         }
     }
 
@@ -1105,12 +1171,4 @@ public final class PortScanner: @unchecked Sendable {
         }
     }
 
-    private static func descendants(of pid: Int) -> [Int] {
-        var result: [Int] = []
-        for child in childPIDs(of: pid) {
-            result.append(child)
-            result.append(contentsOf: descendants(of: child))
-        }
-        return result
-    }
 }

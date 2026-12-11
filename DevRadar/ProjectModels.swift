@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 nonisolated struct ProjectTaskKey: Hashable, Sendable {
     let projectID: UUID
@@ -52,20 +53,75 @@ nonisolated struct ProjectStore: Sendable {
         self.url = url
     }
 
-    func load() throws -> [ManagedProject] {
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        let projects = try JSONDecoder().decode([ManagedProject].self, from: Data(contentsOf: url))
-        try Self.checkIdentities(projects)
-        return projects
+    // Compare the bytes actually read, including fields not represented by this client.
+    // A missing file is not interchangeable with a stored empty JSON array.
+    enum Revision: Equatable, Sendable { case missing, file(Data) }
+    enum WriteConflict: LocalizedError {
+        case changed, busy
+        var errorDescription: String? {
+            switch self {
+            case .changed: "项目配置已被其他窗口或程序修改，请重新读取后再编辑"
+            case .busy: "项目配置正在保存，请稍后重试"
+            }
+        }
     }
 
-    func save(_ projects: [ManagedProject]) throws {
+    func snapshot() throws -> (projects: [ManagedProject], revision: Revision) {
+        let actual = try revision()
+        guard case .file(let bytes) = actual else { return ([], .missing) }
+        let projects = try JSONDecoder().decode([ManagedProject].self, from: bytes)
         try Self.checkIdentities(projects)
-        let parent = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        return (projects, actual)
+    }
+
+    private func revision() throws -> Revision {
+        do { return .file(try Data(contentsOf: url)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return .missing }
+    }
+
+    func load() throws -> [ManagedProject] { try snapshot().projects }
+
+    @discardableResult
+    func save(_ projects: [ManagedProject], replacing expected: Revision) throws -> Revision {
+        try Self.checkIdentities(projects)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(projects).write(to: url, options: .atomic)
+        let data = try encoder.encode(projects)
+        let parent = url.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: parent.path) {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+        // The archive is atomically replaced, so locking its inode would not serialize
+        // the next opener. Lock the stable directory for this short compare-and-replace.
+        let fd = Darwin.open(parent.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK { throw WriteConflict.busy }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard try revision() == expected else { throw WriteConflict.changed }
+        // A task command can contain credentials. Foundation's atomic writer
+        // inherits umask, so publish an already-private inode instead of chmod after rename.
+        let temporary = ".devradar-projects-" + UUID().uuidString
+        let output = openat(fd, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode_t(0o600))
+        guard output >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { _ = unlinkat(fd, temporary, 0) }
+        let handle = FileHandle(fileDescriptor: output, closeOnDealloc: true)
+        do {
+            guard fchmod(output, mode_t(0o600)) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw error
+        }
+        guard renameat(fd, temporary, fd, url.lastPathComponent) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return .file(data)
     }
 
     private static func checkIdentities(_ projects: [ManagedProject]) throws {

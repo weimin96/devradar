@@ -9,7 +9,9 @@ final class AppPortScanner {
     var isScanning = false
     var webServicePorts = Set<Int>()
 
-    typealias Discover = (@escaping ([PortInfo]) -> Void) -> Void
+    typealias Discovery = Result<PortScanner.Scan, Error>
+    typealias Discover = (@escaping (Discovery) -> Void) -> Void
+    @ObservationIgnored private var discoveryError: String?
     typealias Probe = ([Int], @escaping (Set<Int>) -> Void) -> Void
     typealias Stop = (PortInfo, ProcessStopMode, @escaping (String?) -> Void) -> Void
 
@@ -32,7 +34,7 @@ final class AppPortScanner {
             let guiAppPIDs = Set(NSWorkspace.shared.runningApplications
                 .filter { $0.bundleIdentifier != nil }.map { Int($0.processIdentifier) })
             DispatchQueue.global(qos: .userInitiated).async {
-                let results = scanner.fetchPorts(includeAll: true, excludingPIDs: guiAppPIDs)
+                let results = Discovery { try scanner.discoverPorts(includeAll: true, excludingPIDs: guiAppPIDs) }
                 DispatchQueue.main.async { completion(results) }
             }
         }, probe: Self.probeWebServices, stop: { port, mode, completion in
@@ -72,9 +74,27 @@ final class AppPortScanner {
         let active = generation
         discover { [weak self] results in
             guard let self, self.generation == active else { return }
-            self.ports = results
-            self.refreshWebServices(for: results)
             self.isScanning = false
+            let previous = self.discoveryError
+            self.discoveryError = nil
+            switch results {
+            case .failure(let error):
+                self.discoveryError = "端口扫描失败：\(error.localizedDescription)"
+            case .success(let snapshot):
+                let retained: [PortInfo] = snapshot.dockerUnavailable ? self.ports.filter { $0.containerID != nil }.map { row in
+                    var stale = row; stale.allowsLoopbackProbe = false; return stale
+                } : []
+                self.ports = snapshot.ports + retained
+                // Never probe stale containers. Keep the old rows visible as last-known only.
+                self.refreshWebServices(for: self.ports)
+                if snapshot.dockerUnavailable {
+                    self.discoveryError = retained.isEmpty ? "Docker 无法连接，当前仅显示本机进程端口" : "Docker 无法连接，已保留上次的容器端口"
+                }
+            }
+            if previous != self.discoveryError {
+                if let message = self.discoveryError { self.lastError = message }
+                else if self.lastError == previous { self.lastError = nil }
+            }
         }
     }
 
@@ -88,8 +108,12 @@ final class AppPortScanner {
     }
 
     func preferredWebPort(for ports: [PortInfo]) -> Int? {
-        let detected = ports.filter { webServicePorts.contains($0.port) }
-        let candidates = detected.isEmpty ? ports : detected
+        let owners = Dictionary(grouping: self.ports, by: \.port)
+        let reachable = ports.filter { row in
+            row.allowsLoopbackProbe && !(owners[row.port] ?? []).contains(where: { $0.id != row.id })
+        }
+        let detected = reachable.filter { webServicePorts.contains($0.port) }
+        let candidates = detected.isEmpty ? reachable : detected
         return candidates.max { lhs, rhs in
             webScore(lhs) < webScore(rhs)
         }?.port

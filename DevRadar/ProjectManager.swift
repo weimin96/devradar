@@ -21,6 +21,7 @@ final class ProjectManager {
     private var gitCancellation: ProjectCancellation?
     var gitRequest: ProjectGitRequest?
     private(set) var isQuitting = false
+    @ObservationIgnored private var revision: ProjectStore.Revision?
     private let store: ProjectStore
 
     init(store: ProjectStore = ProjectStore()) {
@@ -29,19 +30,30 @@ final class ProjectManager {
     }
 
     func reload() {
-        do { projects = try store.load(); loadFailed = false; error = nil }
-        catch { loadFailed = true; self.error = "无法读取项目配置：\(error.localizedDescription)" }
+        do {
+            let snapshot = try store.snapshot()
+            projects = snapshot.projects
+            revision = snapshot.revision
+            loadFailed = false; error = nil
+        } catch {
+            revision = nil; loadFailed = true
+            self.error = "无法读取项目配置：\(error.localizedDescription)"
+        }
     }
 
-    func save(_ project: ManagedProject) throws {
+    // For an editor opened before a reload, validate its own draft base as well as
+    // the manager's disk revision. A removed project cannot be recreated by an old edit.
+    func save(_ project: ManagedProject, replacing original: ManagedProject?) throws {
         guard !loadFailed else { throw ProjectError.message("请先修复项目配置文件并重新读取") }
         guard !isBusy(project) else { throw ProjectError.message("请先停止该项目的任务并等待 Git 操作结束") }
+        guard projects.first(where: { $0.id == project.id }) == original else {
+            throw ProjectError.message("项目已变化，请关闭编辑窗口并重新打开")
+        }
         try ProjectStore.validate(project, among: projects)
         var updated = projects
         if let index = updated.firstIndex(where: { $0.id == project.id }) { updated[index] = project }
         else { updated.append(project) }
-        try store.save(updated)
-        projects = updated
+        try persist(updated)
         gitStates[project.id] = nil; gitMessages[project.id] = nil
     }
 
@@ -49,15 +61,27 @@ final class ProjectManager {
     func remove(_ project: ManagedProject) -> Bool {
         do {
             guard !loadFailed, !isBusy(project) else { throw ProjectError.message("项目当前不可移除") }
+            guard projects.contains(project) else { throw ProjectError.message("项目已变化，请重新确认移除") }
             let updated = projects.filter { $0.id != project.id }
-            try store.save(updated)
-            projects = updated
+            try persist(updated)
             gitStates[project.id] = nil; gitMessages[project.id] = nil
             runs = runs.filter { $0.value.projectID != project.id }
             return true
         } catch {
             self.error = error.localizedDescription
             return false
+        }
+    }
+
+    private func persist(_ updated: [ManagedProject]) throws {
+        guard let revision else { throw ProjectError.message("请先重新读取项目配置") }
+        do {
+            self.revision = try store.save(updated, replacing: revision)
+            projects = updated
+        } catch ProjectStore.WriteConflict.changed {
+            self.revision = nil; loadFailed = true
+            error = ProjectStore.WriteConflict.changed.localizedDescription
+            throw ProjectStore.WriteConflict.changed
         }
     }
 

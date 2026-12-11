@@ -41,7 +41,7 @@ struct PortWebProbeState {
         entries = entries.filter { groups[$0.key] != nil }
         var due: [Int] = []
         for (port, rows) in groups {
-            guard (1...65535).contains(port), let representative = rows.first(where: \.isDevelopmentService) else {
+            guard (1...65535).contains(port), let representative = rows.first(where: { $0.isDevelopmentService && $0.allowsLoopbackProbe }) else {
                 entries.removeValue(forKey: port)
                 continue
             }

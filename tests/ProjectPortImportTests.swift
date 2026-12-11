@@ -71,7 +71,7 @@ struct ProjectPortImportTests {
         }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = ["-c", "import os,pathlib,time; pathlib.Path(os.environ['DEVRADAR_READY']).touch(); time.sleep(30)"]
+        process.arguments = ["-c", "import os,pathlib,socket,time; ss=[socket.socket(),socket.socket()]; [(s.bind(('127.0.0.1',0)),s.listen()) for s in ss]; pathlib.Path(os.environ['DEVRADAR_READY']).write_text(' '.join(str(s.getsockname()[1]) for s in ss)); time.sleep(30)"]
         process.environment = ProcessInfo.processInfo.environment.merging(["DEVRADAR_READY": readyFile.path]) { _, value in value }
         process.currentDirectoryURL = module
         try process.run()
@@ -81,12 +81,22 @@ struct ProjectPortImportTests {
             let pid = Int(owner.processIdentifier)
             guard let identity = ProcessIdentity.read(pid: pid) else { throw ProjectError.message("无法读取验证进程身份") }
             return PortInfo(port: number, processName: "python3", pid: pid, directory: directory.path,
-                            command: "python3", executable: identity.executable, projectDirectory: directory.path,
+                            command: PortScanner.currentCommand(for: pid), executable: identity.executable, projectDirectory: directory.path,
                             projectRootDirectory: workspace.path, projectName: "收藏验证", serviceName: nil,
                             containerID: nil, containerName: nil, composeProject: nil, composeService: nil,
                             cpuPercent: nil, memoryBytes: nil, uptimeSeconds: nil, processIdentity: identity)
         }
-        let backendPort = try port(8080, owner: process, directory: module)
+        let backendNumbers = try String(contentsOf: readyFile, encoding: .utf8).split(separator: " ").compactMap { Int($0) }
+        try expect(backendNumbers.count == 2, "two fixture listeners ready")
+        let backendPort = try port(backendNumbers[0], owner: process, directory: module)
+        let changed = PortInfo(port: backendPort.port, processName: "python3", pid: backendPort.pid,
+                               directory: module.path, command: "old command", executable: backendPort.executable,
+                               projectDirectory: module.path, projectRootDirectory: workspace.path, projectName: nil,
+                               serviceName: nil, containerID: nil, containerName: nil, composeProject: nil,
+                               composeService: nil, cpuPercent: nil, memoryBytes: nil, uptimeSeconds: nil,
+                               processIdentity: backendPort.processIdentity)
+        try expect(try ProjectPortImport(port: changed, existing: []).project.tasks.isEmpty,
+                   "a changed command is not silently persisted under the old observation")
         let sameName = ManagedProject(name: "收藏验证", directory: "/tmp")
         let collected = try ProjectPortImport(port: backendPort, existing: [sameName])
         try expect(collected.project.id != sameName.id && collected.project.directory == workspace.resolvingSymlinksInPath().path
@@ -96,7 +106,7 @@ struct ProjectPortImportTests {
         try expect(collected.project.tasks.first?.directory == "backend", "task retains relative working directory")
         var saved = collected.project
         saved.name = "自定义项目名"
-        let repeated = try ProjectPortImport(port: port(8081, owner: process, directory: module), existing: [saved])
+        let repeated = try ProjectPortImport(port: port(backendNumbers[1], owner: process, directory: module), existing: [saved])
         try expect(repeated.project == saved && repeated.note.contains("未重复添加"),
                    "another port of the same process preserves project identity, custom name and task")
         var stale = backendPort
@@ -108,13 +118,18 @@ struct ProjectPortImportTests {
         let frontendProcess = Process()
         frontendProcess.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         let frontendReady = workspace.appendingPathComponent("frontend.ready")
-        frontendProcess.arguments = ["-c", "import os,pathlib,time; pathlib.Path(os.environ['DEVRADAR_READY']).touch(); time.sleep(31)"]
+        frontendProcess.arguments = ["-c", "import os,pathlib,socket,time; ss=[socket.socket(),socket.socket()]; [(s.bind(('127.0.0.1',0)),s.listen()) for s in ss]; pathlib.Path(os.environ['DEVRADAR_READY']).write_text(' '.join(str(s.getsockname()[1]) for s in ss)); time.sleep(31)"]
         frontendProcess.environment = ProcessInfo.processInfo.environment.merging(["DEVRADAR_READY": frontendReady.path]) { _, value in value }
         frontendProcess.currentDirectoryURL = frontend
         try frontendProcess.run()
         defer { if frontendProcess.isRunning { frontendProcess.terminate(); frontendProcess.waitUntilExit() } }
         try waitUntilReady(frontendReady, process: frontendProcess)
-        let frontendPort = try port(5189, owner: frontendProcess, directory: frontend)
+        let frontendNumbers = try String(contentsOf: frontendReady, encoding: .utf8).split(separator: " ").compactMap { Int($0) }
+        try expect(frontendNumbers.count == 2, "frontend listeners ready")
+        let frontendPort = try port(frontendNumbers[0], owner: frontendProcess, directory: frontend)
+        let stalePort = try port(frontendNumbers[0], owner: process, directory: module)
+        try expect(try ProjectPortImport(port: stalePort, existing: []).project.tasks.isEmpty,
+                   "a still-live process cannot donate a command for a listener it does not own")
         let frontendOnly = try ProjectPortImport(port: frontendPort, existing: [])
         try expect(frontendOnly.project.tasks.map(\.directory) == ["frontend"], "a sibling process is not imported automatically")
         let multiple = try ProjectPortImport(port: frontendPort, existing: [sameName, saved])
@@ -129,7 +144,7 @@ struct ProjectPortImportTests {
         let store = ProjectStore(url: workspace.appendingPathComponent("projects.json"))
         try expect(!FileManager.default.fileExists(atPath: store.url.path), "preview does not persist configuration")
         try ProjectStore.validate(multiple.project, among: [])
-        try store.save([multiple.project])
+        try store.save([multiple.project], replacing: .missing)
         try expect(try store.load() == [multiple.project], "all recognized commands survive confirmation and reload")
         process.terminate(); process.waitUntilExit()
         let exited = try ProjectPortImport(port: backendPort, existing: [])

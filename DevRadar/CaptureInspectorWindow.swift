@@ -500,7 +500,7 @@ private struct CaptureInspectorView: View {
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     } else if event.type == "started" {
-                        Text("进行中")
+                        Text(event.statusLabel)
                             .font(.caption2)
                             .foregroundStyle(.orange)
                     }
@@ -549,9 +549,7 @@ private struct CaptureInspectorView: View {
                         .font(.headline)
                     detailField("进程归属", "来源未识别（系统代理流量）")
                     detailField("方法 / 类型", event.method ?? event.type)
-                    detailField("请求状态", event.type == "started" ? "进行中" :
-                        event.type == "request" ? "已完成" :
-                        event.type == "error" ? "失败" : event.type)
+                    detailField("请求状态", event.statusLabel)
                     if let timestamp = event.timestamp {
                         detailField("事件时间 (UTC)", timestamp)
                     }

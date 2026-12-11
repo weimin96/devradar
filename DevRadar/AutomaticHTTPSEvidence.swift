@@ -47,6 +47,11 @@ final class AutomaticHTTPSEvidenceManager {
         self.archive = archive
     }
 
+    /// A missing frame breaks the run of consecutive high observations.
+    func missingSample(for applicationID: String) {
+        highSampleCount.removeValue(forKey: applicationID)
+    }
+
     func observe(application: ApplicationTraffic, newlyDetectedSpike: Bool, at now: Date) {
         let enabled = (UserDefaults.standard.object(forKey: "automaticHTTPSConnectionEvidence") as? Bool) ?? true
         let ignored = IgnoreRules.strings(
@@ -67,7 +72,7 @@ final class AutomaticHTTPSEvidenceManager {
             consecutiveHighSamples: count,
             activeCount: sessions.count, lastCapture: recentTriggers[application.id]
         ) else { return }
-        guard archive.acceptsNewSession(at: now) else { return }
+        guard archive.acceptsNewSession() else { return }
         begin(application: application, triggeredAt: now)
     }
 

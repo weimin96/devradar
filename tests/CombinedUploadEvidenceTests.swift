@@ -19,7 +19,7 @@ struct CombinedUploadEvidenceTests {
                 windowEnd: now.addingTimeInterval(offset + 20),
                 samples: [.init(date: now.addingTimeInterval(offset), uploadBytesPerSecond: 3_000_000,
                                 downloadBytesPerSecond: 400)],
-                connections: [], isComplete: true
+                connections: [], observationState: .windowElapsed
             )
         }
         func automatic(_ appID: String = "com.tencent.wetype",

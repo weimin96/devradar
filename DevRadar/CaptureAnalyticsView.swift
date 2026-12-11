@@ -31,10 +31,10 @@ struct CaptureAnalyticsView: View {
         localProxy.events.filter { $0.type == "request" }
     }
 
-    private var destinationRows: [ProxyDestinationRow] {
-        ProxyDestinationRanking.rank(completedRequests.compactMap { event in
-            guard let host = event.host else { return nil }
-            return ProxyUploadRecord(host: host, uploadBytes: event.uploadBytes ?? 0)
+    private var destinationRows: Result<[ProxyDestinationRow], ProxyAnalyticsError> {
+        ProxyDestinationRanking.rank(completedRequests.map {
+            // Go omits a zero byte count. An absent destination is NOT zero traffic.
+            ProxyUploadRecord(host: $0.host ?? "", uploadBytes: $0.uploadBytes ?? 0)
         })
     }
 
@@ -44,15 +44,8 @@ struct CaptureAnalyticsView: View {
             .prefix(5).map { $0 }
     }
 
-    private var proxyUploadBuckets: [ProxyUploadBucket] {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let samples = completedRequests.compactMap { event -> ProxyUploadSample? in
-            guard let timestamp = event.timestamp,
-                  let date = formatter.date(from: timestamp) else { return nil }
-            return ProxyUploadSample(date: date, uploadBytes: event.uploadBytes ?? 0)
-        }
-        return Array(ProxyUploadTimeline.buckets(samples).suffix(24))
+    private var proxyUploadBuckets: Result<[ProxyUploadBucket], ProxyAnalyticsError> {
+        ProxyUploadTimeline.buckets(records: completedRequests.map { ($0.timestamp, $0.uploadBytes ?? 0) })
     }
 
     var body: some View {
@@ -180,11 +173,9 @@ struct CaptureAnalyticsView: View {
                 )
                 statistic(
                     "监测开始后上传",
-                    ByteCountFormatter.string(
-                        fromByteCount: Int64(clamping: packetCapture.httpsConnections.reduce(UInt64(0)) {
-                            $0 &+ $1.uploadedBytes
-                        }), countStyle: .file
-                    ),
+                    AutomaticHTTPSRecord.displayBytes(AutomaticHTTPSRecord.totalBytes(
+                        packetCapture.httpsConnections.lazy.map(\.uploadedBytes)
+                    )),
                     symbol: "arrow.up"
                 )
             }
@@ -206,20 +197,14 @@ struct CaptureAnalyticsView: View {
                                 .font(.caption.monospaced())
                                 .textSelection(.enabled)
                             Spacer()
-                            Text(ByteCountFormatter.string(
-                                fromByteCount: Int64(clamping: connection.uploadedBytes),
-                                countStyle: .file
-                            ))
+                            Text(AutomaticHTTPSRecord.displayBytes(connection.uploadedBytes))
                             .font(.caption.monospacedDigit())
                         }
                         HStack(spacing: 8) {
                             Text("PID \(connection.pid)")
                             Text(connection.protocolLabel)
                             Spacer()
-                            Text("↓ " + ByteCountFormatter.string(
-                                fromByteCount: Int64(clamping: connection.downloadedBytes),
-                                countStyle: .file
-                            ))
+                            Text("↓ " + AutomaticHTTPSRecord.displayBytes(connection.downloadedBytes))
                         }
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -322,20 +307,26 @@ struct CaptureAnalyticsView: View {
     }
 
     private var proxySummary: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let ranking = destinationRows
+        let timeline = proxyUploadBuckets
+        return VStack(alignment: .leading, spacing: 16) {
             Label("系统代理 · 请求来源未识别。域名统计包含所有经过该代理的应用，不能作为所选应用的证据。", systemImage: "exclamationmark.shield")
                 .font(.caption)
                 .foregroundStyle(.orange)
             HStack(spacing: 12) {
                 statistic("已完成请求", "\(completedRequests.count)", symbol: "checkmark.circle")
                 statistic("累计上传", ByteCountFormatter.string(fromByteCount: localProxy.uploadedBytes, countStyle: .file), symbol: "arrow.up")
-                statistic("活跃域名", "\(destinationRows.count)", symbol: "globe")
+                switch ranking {
+                case .success(let rows): statistic("活跃域名", "\(rows.count)", symbol: "globe")
+                case .failure: statistic("活跃域名", "无法统计", symbol: "globe")
+                }
             }
             section("代理请求上传趋势 · 15 秒窗口") {
-                if proxyUploadBuckets.isEmpty {
-                    unavailable("等待完成的 HTTP 请求…")
-                } else {
-                    Chart(proxyUploadBuckets) { point in
+                switch timeline {
+                case .failure(let reason): projectionFailure(reason)
+                case .success(let buckets) where buckets.isEmpty: unavailable("等待完成的 HTTP 请求…")
+                case .success(let buckets):
+                    Chart(Array(buckets.suffix(24))) { point in
                         BarMark(
                             x: .value("时间", point.date),
                             y: .value("上传 KB", Double(point.uploadBytes) / 1024)
@@ -351,10 +342,11 @@ struct CaptureAnalyticsView: View {
                     .foregroundStyle(.secondary)
             }
             section("上传目的地 · 已保留请求") {
-                if destinationRows.isEmpty {
-                    unavailable("尚无已完成的 HTTP 请求。")
-                } else {
-                    ForEach(Array(destinationRows.prefix(10))) { item in
+                switch ranking {
+                case .failure(let reason): projectionFailure(reason)
+                case .success(let rows) where rows.isEmpty: unavailable("尚无已完成的 HTTP 请求。")
+                case .success(let rows):
+                    ForEach(Array(rows.prefix(10))) { item in
                         HStack(spacing: 8) {
                             Text(item.host)
                                 .font(.caption)
@@ -418,6 +410,13 @@ struct CaptureAnalyticsView: View {
             Text(name).font(.subheadline.weight(.semibold))
             content()
         }
+    }
+
+    private func projectionFailure(_ reason: ProxyAnalyticsError) -> some View {
+        Label("此项统计不可用：\(reason.localizedDescription)。未显示部分结果。", systemImage: "exclamationmark.triangle")
+            .font(.caption)
+            .foregroundStyle(.orange)
+            .accessibilityElement(children: .combine)
     }
 
     private func unavailable(_ message: String) -> some View {

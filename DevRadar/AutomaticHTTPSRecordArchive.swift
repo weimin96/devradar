@@ -12,19 +12,21 @@ final class AutomaticHTTPSRecordArchive {
     @ObservationIgnored private var pending: [AutomaticHTTPSRecord] = []
     @ObservationIgnored private var cleanup: Set<UUID> = []
     @ObservationIgnored private var readWarning: String?
-    @ObservationIgnored private var lastWriteAttempt: Date?
+    @ObservationIgnored private var lastWriteAttempt: TimeInterval?
+    private let uptime: () -> TimeInterval
     private let files = FileManager.default
 
-    init(directory: URL) {
+    init(directory: URL, uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.uptime = uptime
         self.directory = directory
         restore()
     }
 
     /// A storage outage must not start an unbounded queue. At most the two
     /// already-running sessions can finish after the first failing write.
-    func acceptsNewSession(at now: Date) -> Bool {
+    func acceptsNewSession() -> Bool {
         guard !pending.isEmpty else { return true }
-        if let lastWriteAttempt, now.timeIntervalSince(lastWriteAttempt) < 20 { return false }
+        if let lastWriteAttempt, uptime() - lastWriteAttempt < 20 { return false }
         return flush()
     }
 
@@ -37,7 +39,7 @@ final class AutomaticHTTPSRecordArchive {
     @discardableResult
     func flush() -> Bool {
         while let next = pending.first {
-            lastWriteAttempt = Date()
+            lastWriteAttempt = uptime()
             do { try write(next) } catch {
                 lastError = "自动连接证据保存失败：\(error.localizedDescription)"
                 return false
@@ -85,10 +87,6 @@ final class AutomaticHTTPSRecordArchive {
             lastError = "自动连接证据清空失败：\(error.localizedDescription)"
             return false
         }
-    }
-
-    private func url(for id: UUID) -> URL {
-        directory.appendingPathComponent(id.uuidString + ".json")
     }
 
     private func archiveFD() throws -> Int32? {
@@ -146,10 +144,12 @@ final class AutomaticHTTPSRecordArchive {
         let data = try encoder.encode(record)
         // The temporary file is private from creation. Publish only after the whole
         // record has been written and closed; an existing file is never replaced.
-        let temp = directory.appendingPathComponent(".pending-" + UUID().uuidString)
-        let fd = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode_t(0o600))
+        guard let parent = try archiveFD() else { throw CocoaError(.fileNoSuchFile) }
+        defer { close(parent) }
+        let temp = ".pending-" + UUID().uuidString
+        let fd = openat(parent, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { try? files.removeItem(at: temp) }
+        defer { _ = unlinkat(parent, temp, 0) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
             try handle.write(contentsOf: data)
@@ -158,7 +158,9 @@ final class AutomaticHTTPSRecordArchive {
             try? handle.close()
             throw error
         }
-        try files.moveItem(at: temp, to: url(for: record.id))
+        guard renameatx_np(parent, temp, parent, record.id.uuidString + ".json", UInt32(RENAME_EXCL)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     private func readSnapshot(requireReadable: Bool) throws -> (records: [AutomaticHTTPSRecord], warning: String?) {

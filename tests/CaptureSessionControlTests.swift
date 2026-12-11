@@ -6,15 +6,16 @@ import Foundation
     var tick: (@MainActor @Sendable () -> Void)?
     var sent: [pid_t] = []
     var ended = false
+    var observation = CaptureChildOperations.Observation.child(.init(seconds: 10, microseconds: 300))
     var outcome: CaptureChildOperations.StopResult = .sent
     var time = Date(timeIntervalSince1970: 1_000)
 
     var child: CaptureChildOperations {
-        CaptureChildOperations(interrupt: { pid in
+        CaptureChildOperations(observe: { _ in self.ended ? .gone : self.observation }, sendInterrupt: { pid in
             precondition(self.tick != nil, "exit observation must precede a stop request")
             self.sent.append(pid)
             return self.outcome
-        }, exited: { _ in self.ended }, now: { self.time }, schedule: { tick in
+        }, now: { self.time }, schedule: { tick in
             self.tick = tick
             return Timer(timeInterval: 1, repeats: false) { _ in }
         })
@@ -95,6 +96,33 @@ import Foundation
         precondition(capture.state == .failed && capture.canCloseSession && !capture.isBusy)
         precondition(capture.lastError?.contains("12 秒") == true)
         capture.clear()
+        // Retaining a numeric PID and matching executable is not proof that
+        // the new process is the one returned by the authorization receipt.
+        for useDNS in [true, false] {
+            let h = Harness()
+            let log = try emptyLog(useDNS ? "dns-reuse" : "packet-reuse")
+            let d = h.dns()
+            let p = PacketCaptureManager(child: h.child)
+            if useDNS {
+                d.start()
+                h.receipt!(.success((42, log)))
+            } else {
+                p.state = .authorizing
+                p.didStartChild(42, textLog: log)
+            }
+            h.observation = .child(.init(seconds: 10, microseconds: 301))
+            if useDNS { d.stop() } else { p.stop() }
+            precondition(h.sent.isEmpty && !d.running && !p.isBusy)
+        }
+        let unknown = Harness()
+        unknown.observation = .unknown
+        let unknownLease = unknown.child.register(45)
+        unknown.observation = .child(.init(seconds: 11, microseconds: 8))
+        precondition(unknown.child.interrupt(unknownLease) == .unconfirmed && unknown.sent.isEmpty)
+        precondition(!unknown.child.exited(unknownLease))
+        unknown.ended = true
+        precondition(unknown.child.exited(unknownLease))
+
         print("CaptureSessionControlTests: DNS delayed authorization, denial, stale generation, deadline/retry; PCAP startup timeout and owned-child exit passed.")
     }
 }

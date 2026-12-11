@@ -124,7 +124,7 @@ struct NetworkPersistenceTests {
             archive.append(next)
             try require(manager.records.map(\.id) == saved.map(\.id), "写入失败不能展示新证据或淘汰已保存证据")
             try require(manager.lastError != nil && !manager.stopAll(), "证据尚未持久化时退出保存必须失败")
-            try require(!archive.acceptsNewSession(at: now), "写失败后应暂停新会话，避免积压")
+            try require(!archive.acceptsNewSession(), "写失败后应暂停新会话，避免积压")
             try require(AutomaticHTTPSEvidenceManager(directory: directory).records.map(\.id) == saved.map(\.id),
                         "重启后仍应见到全部已保存记录")
         }

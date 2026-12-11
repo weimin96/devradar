@@ -14,7 +14,7 @@ final class DNSCaptureManager {
     var state = State.idle
     var error: String?
     var parser = DNSCaptureParser()
-    private var pid: pid_t?
+    private var lease: CaptureChildOperations.Lease?
     private var logURL: URL?
     private var offset: UInt64 = 0
     private var partialLine = ""
@@ -33,7 +33,7 @@ final class DNSCaptureManager {
     init(operations: Operations) { self.operations = operations }
     convenience init() { self.init(operations: .system) }
 
-    var waitingForStop: Bool { state == .stopping && (pid == nil || session.stopDelivered) }
+    var waitingForStop: Bool { state == .stopping && (lease == nil || session.stopDelivered) }
 
     var running: Bool {
         state == .authorizing || state == .starting || state == .capturing || state == .stopping
@@ -54,13 +54,13 @@ final class DNSCaptureManager {
         let generation = session.generation
         operations.authorize(user) { [weak self] response in
             guard let self, self.session.generation == generation,
-                  self.state == .authorizing || self.state == .stopping, self.pid == nil else { return }
+                  self.state == .authorizing || self.state == .stopping, self.lease == nil else { return }
             switch response {
             case .failure(let error):
                 self.state = .failed
                 self.error = error.localizedDescription
             case .success(let (pid, logURL)):
-                self.pid = pid
+                self.lease = self.operations.child.register(pid)
                 self.logURL = logURL
                 self.startedAt = self.operations.child.now()
                 // Observe exit even if stop was requested before the receipt.
@@ -144,12 +144,12 @@ final class DNSCaptureManager {
         guard running else { return }
         session.requestStop()
         state = .stopping
-        guard let pid, !session.stopDelivered else { return }
-        switch operations.child.interrupt(pid) {
+        guard let lease, !session.stopDelivered else { return }
+        switch operations.child.interrupt(lease) {
         case .sent:
             session.didSendStop()
         case .noLongerOwned:
-            self.pid = nil
+            self.lease = nil
             timer?.invalidate()
             timer = nil
             state = .completed
@@ -171,8 +171,8 @@ final class DNSCaptureManager {
     private func refresh() {
         guard state == .starting || state == .capturing || state == .stopping else { return }
         readNewLines()
-        if let pid, operations.child.exited(pid) {
-            self.pid = nil
+        if let lease, operations.child.exited(lease) {
+            self.lease = nil
             state = .completed
             timer?.invalidate()
             timer = nil
@@ -224,7 +224,7 @@ final class DNSCaptureManager {
         timer = nil
         if let logURL { try? FileManager.default.removeItem(at: logURL) }
         logURL = nil
-        pid = nil
+        lease = nil
         offset = 0
         partialLine = ""
         readPending = false

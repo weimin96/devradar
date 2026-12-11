@@ -63,6 +63,25 @@ struct AutomaticHTTPSEvidenceTests {
         let text = String(decoding: data, as: UTF8.self)
         check(!text.contains("password") && !text.contains("httpBody") && !text.contains("requestHeaders"),
               "serialized automatic evidence contains no plaintext content fields")
+        // A legacy record stores raw per-flow counters, not a derived total.
+        func legacyFlows(second: UInt64) throws -> AutomaticHTTPSRecord {
+            let json = """
+            {"id":"00000000-0000-0000-0000-000000000001","applicationID":"fixture","applicationName":"fixture","pids":[42],
+             "triggeredAt":"2026-01-01T00:00:00Z","triggerUploadBytesPerSecond":0,"monitorStartedAt":"2026-01-01T00:00:00Z",
+             "monitorFinishedAt":"2026-01-01T00:00:01Z","status":"completed","observations":[{"timestamp":"2026-01-01T00:00:00Z",
+             "flows":[{"id":"one","pid":42,"transport":"tcp","remoteAddress":"fixture","classification":"fixture","uploadedBytes":18446744073709551615,"downloadedBytes":0},
+                      {"id":"two","pid":42,"transport":"tcp","remoteAddress":"fixture","classification":"fixture","uploadedBytes":\(second),"downloadedBytes":0}]}]}
+            """
+            return try decoded.decode(AutomaticHTTPSRecord.self, from: Data(json.utf8))
+        }
+        let exact = try legacyFlows(second: 0), exceeded = try legacyFlows(second: 1)
+        check(exact.uploadedBytes == UInt64.max && AutomaticHTTPSRecord.displayBytes(exact.uploadedBytes).contains(String(UInt64.max)),
+              "largest valid unsigned total is not clamped to a smaller display value")
+        check(exceeded.uploadedBytes == nil && AutomaticHTTPSRecord.displayBytes(exceeded.uploadedBytes) == "总量超出范围",
+              "two large independent flows do not wrap to zero")
+        let reencoded = try encoder.encode(exceeded)
+        let reread = try decoded.decode(AutomaticHTTPSRecord.self, from: reencoded)
+        check(reread.latestFlows.map(\.uploadedBytes) == [UInt64.max, 1], "raw counters survive re-export")
         print("AutomaticHTTPSEvidenceTests: all tests passed")
     }
 }

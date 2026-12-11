@@ -54,10 +54,10 @@ struct ProjectPortImportIntegrationTests {
         let api = try start("backend", count: 2), web = try start("frontend", count: 1)
         let scanner = PortScanner()
         try require(scanner.fetchPorts(localPIDs: []).isEmpty, "Empty PID scope must not discover anything")
-        let onlyAPI = scanner.fetchPorts(localPIDs: [api.pid])
+        let onlyAPI = try scanner.fetchPorts(localPIDs: [api.pid])
         try require(onlyAPI.count == 2 && onlyAPI.allSatisfy { $0.pid == api.pid },
                     "Scoped scan should omit even another fixture's listening process")
-        let rows = scanner.fetchPorts(localPIDs: [api.pid, web.pid])
+        let rows = try scanner.fetchPorts(localPIDs: [api.pid, web.pid])
         try require(rows.count == 3, "Expected exactly 3 discovered listening sockets")
         func row(_ number: Int, owner: Int) throws -> PortInfo {
             guard let row = rows.first(where: { $0.port == number && $0.pid == owner }),
@@ -72,7 +72,7 @@ struct ProjectPortImportIntegrationTests {
                     "Collecting a single row must not add the sibling service")
         try require(!fm.fileExists(atPath: store.url.path), "Preview must not save")
         try ProjectStore.validate(first, among: [])
-        try store.save([first])
+        let firstRevision = try store.save([first], replacing: .missing)
         let duplicate = try ProjectPortImport(port: row(api.ports[1], owner: api.pid), existing: store.load()).project
         try require(duplicate == first, "Same process listening twice should not duplicate its startup task")
         let second = try ProjectPortImport(port: row(web.ports[0], owner: web.pid), existing: store.load()).project
@@ -80,7 +80,7 @@ struct ProjectPortImportIntegrationTests {
                     && second.tasks[0] == first.tasks[0] && second.tasks[0].command != second.tasks[1].command,
                     "A second selected module must append to the same saved project")
         try ProjectStore.validate(second, among: store.load())
-        try store.save([second])
+        try store.save([second], replacing: firstRevision)
         try require(try store.load() == [second], "Saved module commands and identities must survive reload")
         print("ProjectPortImportIntegration: 2 real loopback processes, 3 listening sockets, scoped discovery, preview, save, deduplication and reload passed")
     }
