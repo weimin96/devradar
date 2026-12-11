@@ -514,18 +514,6 @@ private struct ServiceGroupView: View {
 
                 Spacer(minLength: 8)
 
-                if let directory = projectRuleDirectory {
-                    Button {
-                        ProjectWindows.collect(name: group.name, directory: directory,
-                                               ports: scanner.ports.filter { $0.projectRootDirectory == directory }, manager: projects)
-                    } label: {
-                        Image(systemName: "bookmark")
-                            .foregroundStyle(Color.accentColor.opacity(0.78))
-                    }
-                    .help("收藏到项目")
-                    .disabled(projects.loadFailed || projects.isQuitting)
-                }
-
                 if showBrowser, let port = scanner.preferredWebPort(for: group.ports) {
                     Button {
                         openBrowser(port: port)
@@ -599,7 +587,7 @@ private struct ServiceGroupView: View {
 
             VStack(spacing: 5) {
                 ForEach(group.ports) { port in
-                    ServiceRow(port: port, scanner: scanner)
+                    ServiceRow(port: port, scanner: scanner, projects: projects)
                 }
             }
         }
@@ -668,6 +656,7 @@ private struct MetricPill: View {
 private struct ServiceRow: View {
     let port: PortInfo
     var scanner: AppPortScanner
+    var projects: ProjectManager
     @AppStorage("showKillButton") private var showKill = true
     @AppStorage(IgnoreRules.projectsKey) private var ignoredProjectsRaw = "[]"
     @AppStorage(IgnoreRules.portsKey) private var ignoredPortsRaw = "[]"
@@ -758,34 +747,7 @@ private struct ServiceRow: View {
             }
 
             Menu {
-                if port.containerID != nil {
-                    Button("停止容器") {
-                        scanner.stop(port: port, mode: .terminate)
-                    }
-                    Button("强制停止容器", role: .destructive) {
-                        scanner.stop(port: port, mode: .force)
-                    }
-                } else {
-                    Button("停止") {
-                        scanner.stop(port: port, mode: .terminate)
-                    }
-                    Button("停止进程树") {
-                        scanner.stop(port: port, mode: .processTree)
-                    }
-                    Divider()
-                    Button("强制停止", role: .destructive) {
-                        scanner.stop(port: port, mode: .force)
-                    }
-                }
-                Divider()
-                Button("隐藏此端口") {
-                    ignoredPortsRaw = IgnoreRules.adding(port: port.port, to: ignoredPortsRaw)
-                }
-                if let projectDirectory = port.projectDirectory {
-                    Button("隐藏此项目") {
-                        ignoredProjectsRaw = IgnoreRules.adding(projectDirectory, to: ignoredProjectsRaw)
-                    }
-                }
+                portActions
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 13))
@@ -794,6 +756,7 @@ private struct ServiceRow: View {
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
+            .accessibilityLabel(Text(verbatim: "端口 \(port.port) 的操作"))
             .fixedSize()
         }
         .padding(.vertical, 2)
@@ -802,33 +765,42 @@ private struct ServiceRow: View {
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
-        .contextMenu {
-            if port.containerID != nil {
-                Button("停止容器") {
-                    scanner.stop(port: port, mode: .terminate)
-                }
-                Button("强制停止容器", role: .destructive) {
-                    scanner.stop(port: port, mode: .force)
-                }
-            } else {
-                Button("停止") {
-                    scanner.stop(port: port, mode: .terminate)
-                }
-                Button("停止进程树") {
-                    scanner.stop(port: port, mode: .processTree)
-                }
-                Button("强制停止", role: .destructive) {
-                    scanner.stop(port: port, mode: .force)
-                }
+        .contextMenu { portActions }
+    }
+
+    @ViewBuilder
+    private var portActions: some View {
+        Button("收藏到项目", systemImage: "bookmark") {
+            ProjectWindows.collect(port: port, manager: projects)
+        }
+        .disabled(projects.loadFailed || projects.isQuitting)
+        Divider()
+        if port.containerID != nil {
+            Button("停止容器") {
+                scanner.stop(port: port, mode: .terminate)
+            }
+            Button("强制停止容器", role: .destructive) {
+                scanner.stop(port: port, mode: .force)
+            }
+        } else {
+            Button("停止") {
+                scanner.stop(port: port, mode: .terminate)
+            }
+            Button("停止进程树") {
+                scanner.stop(port: port, mode: .processTree)
             }
             Divider()
-            Button("隐藏此端口") {
-                ignoredPortsRaw = IgnoreRules.adding(port: port.port, to: ignoredPortsRaw)
+            Button("强制停止", role: .destructive) {
+                scanner.stop(port: port, mode: .force)
             }
-            if let projectDirectory = port.projectDirectory {
-                Button("隐藏此项目") {
-                    ignoredProjectsRaw = IgnoreRules.adding(projectDirectory, to: ignoredProjectsRaw)
-                }
+        }
+        Divider()
+        Button("隐藏此端口") {
+            ignoredPortsRaw = IgnoreRules.adding(port: port.port, to: ignoredPortsRaw)
+        }
+        if let projectDirectory = port.projectDirectory {
+            Button("隐藏此项目") {
+                ignoredProjectsRaw = IgnoreRules.adding(projectDirectory, to: ignoredProjectsRaw)
             }
         }
     }

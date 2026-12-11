@@ -6,7 +6,7 @@ enum ProjectWindows {
     private static var editor: NSWindow?
     private static var logWindows: [UUID: NSWindow] = [:]
 
-    static func collect(name: String, directory: String, ports: [PortInfo], manager: ProjectManager) {
+    static func collect(port: PortInfo, manager: ProjectManager) {
         if let editor, editor.isVisible {
             editor.makeKeyAndOrderFront(nil)
             let alert = NSAlert()
@@ -16,7 +16,7 @@ enum ProjectWindows {
         }
         do {
             guard !manager.loadFailed, !manager.isQuitting else { throw ProjectError.message("项目配置当前不可编辑") }
-            let draft = try ProjectPortImport(name: name, directory: directory, ports: ports, existing: manager.projects)
+            let draft = try ProjectPortImport(port: port, existing: manager.projects)
             guard !manager.isBusy(draft.project) else { throw ProjectError.message("请先停止该项目的任务并等待 Git 操作结束") }
             edit(draft.project, manager: manager, importNote: draft.note)
         } catch {

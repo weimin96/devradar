@@ -232,12 +232,22 @@ public final class PortScanner: @unchecked Sendable {
     public init() {}
 
     public func fetchPorts(includeAll: Bool = false, excludingPIDs: Set<Int> = []) -> [PortInfo] {
-        let currentUser = NSUserName()
+        fetchPorts(includeAll: includeAll, excludingPIDs: excludingPIDs, localPIDs: nil)
+    }
+
+    // A targeted host scan narrows lsof itself. Unlike the normal discovery path it
+    // must never enumerate unrelated listeners or query the Docker daemon.
+    func fetchPorts(includeAll: Bool = false, excludingPIDs: Set<Int> = [], localPIDs: Set<Int>?) -> [PortInfo] {
+        var selectors = ["-a", "-u", NSUserName()]
+        if let localPIDs {
+            guard !localPIDs.isEmpty, localPIDs.allSatisfy({ $0 > 0 }) else { return [] }
+            selectors += ["-p", localPIDs.sorted().map(String.init).joined(separator: ",")]
+        }
         let task = Process()
         let pipe = Pipe()
 
         task.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        task.arguments = ["-a", "-u", currentUser, "-iTCP", "-sTCP:LISTEN", "-n", "-P"]
+        task.arguments = selectors + ["-iTCP", "-sTCP:LISTEN", "-n", "-P"]
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
 
@@ -272,7 +282,7 @@ public final class PortScanner: @unchecked Sendable {
                 }
             }
 
-            let dockerPorts = Self.dockerPortSnapshots()
+            let dockerPorts = localPIDs == nil ? Self.dockerPortSnapshots() : [:]
             let regularRawPorts = rawPorts.filter { dockerPorts[$0.port] == nil }
             let pids = Array(Set(regularRawPorts.map(\.pid)))
             let directories = Self.workingDirectories(for: pids)

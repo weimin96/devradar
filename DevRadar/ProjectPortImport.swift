@@ -6,43 +6,45 @@ nonisolated struct ProjectPortImport {
     let note: String
 
     @MainActor
-    init(name: String, directory: String, ports: [PortInfo], existing: [ManagedProject]) throws {
+    init(port: PortInfo, existing: [ManagedProject]) throws {
+        guard let directory = port.projectRootDirectory ?? port.projectDirectory else {
+            project = ManagedProject(name: port.projectName ?? "", directory: "")
+            note = "未识别到端口 \(port.port) 的项目目录，请手动选择。"
+            return
+        }
         let root = URL(fileURLWithPath: directory).resolvingSymlinksInPath().standardizedFileURL.path
         try ProjectStore.checkDirectory(root)
-        var project = existing.first {
+        let match = existing.first {
             URL(fileURLWithPath: $0.directory).resolvingSymlinksInPath().standardizedFileURL.path == root
-        } ?? ManagedProject(name: name, directory: root)
-        var seen = Set<Int>()
-        var unavailable = 0
-        var added = 0
-        for port in ports {
-            guard port.containerID == nil else { unavailable += 1; continue }
-            guard seen.insert(port.pid).inserted else { continue }
-            guard let directory = port.directory, let executable = port.executable,
-                  let liveDirectory = PortScanner.workingDirectory(for: port.pid) else {
-                unavailable += 1
-                continue
+        }
+        var project = match ?? ManagedProject(name: port.projectName ?? URL(fileURLWithPath: root).lastPathComponent,
+                                              directory: root)
+        if let task = Self.launchTask(for: port, root: root) {
+            if Self.append(task, to: &project) {
+                note = "已预填端口 \(port.port) 的启动任务，请确认启动参数和所需环境变量。"
+            } else {
+                note = "端口 \(port.port) 的启动任务已存在，未重复添加。"
             }
-            let working = URL(fileURLWithPath: directory).resolvingSymlinksInPath().standardizedFileURL.path
-            guard URL(fileURLWithPath: liveDirectory).resolvingSymlinksInPath().standardizedFileURL.path == working,
-                  working == root || working.hasPrefix(root + "/"),
-                  let arguments = Self.arguments(for: port.pid, executable: executable),
-                  let command = Self.command(arguments: arguments, executable: executable) else {
-                unavailable += 1
-                continue
-            }
-            let relative = working == root ? "." : String(working.dropFirst(root.count + 1))
-            let task = ProjectTask(name: working == root ? port.runtimeName : "\(port.runtimeName) · \(URL(fileURLWithPath: working).lastPathComponent)",
-                                   command: command, directory: relative)
-            if Self.append(task, to: &project) { added += 1 }
+        } else {
+            note = "无法还原端口 \(port.port) 的启动命令，未生成任务。"
         }
         self.project = project
-        var messages = [existing.contains(where: { $0.id == project.id })
-                        ? "已匹配收藏项目，保留原有任务。" : "项目目录已预填，保存后加入项目列表。"]
-        if added > 0 { messages.append("已预填 \(added) 个任务，请确认启动参数和所需环境变量。") }
-        if unavailable > 0 { messages.append("部分服务无法还原启动命令，未生成任务（如 IDE 启动的 Java 或 Docker 服务）。") }
-        if added == 0 && unavailable == 0 { messages.append("启动任务已存在，未重复添加。") }
-        note = messages.joined(separator: "\n")
+    }
+
+    @MainActor
+    private static func launchTask(for port: PortInfo, root: String) -> ProjectTask? {
+        guard port.containerID == nil, let directory = port.directory, let executable = port.executable,
+              let identity = port.processIdentity, identity.executable == executable,
+              let liveDirectory = PortScanner.workingDirectory(for: port.pid) else { return nil }
+        let working = URL(fileURLWithPath: directory).resolvingSymlinksInPath().standardizedFileURL.path
+        guard URL(fileURLWithPath: liveDirectory).resolvingSymlinksInPath().standardizedFileURL.path == working,
+              working == root || working.hasPrefix(root + "/"),
+              let arguments = arguments(for: port.pid, executable: executable),
+              ProcessIdentity.read(pid: port.pid) == identity,
+              let command = command(arguments: arguments, executable: executable) else { return nil }
+        let relative = working == root ? "." : String(working.dropFirst(root.count + 1))
+        let name = working == root ? port.runtimeName : "\(port.runtimeName) · \(URL(fileURLWithPath: working).lastPathComponent)"
+        return ProjectTask(name: name, command: command, directory: relative)
     }
 
     static func append(_ task: ProjectTask, to project: inout ManagedProject) -> Bool {

@@ -46,10 +46,17 @@ struct ProjectPortImportTests {
         try expect(!ProjectPortImport.append(equivalent, to: &project), "equivalent relative directory does not duplicate a task")
         try expect(project.id == original.id && project.name == original.name && project.tasks.first == original.tasks.first,
                    "existing project identity and tasks are preserved")
-        let draft = try ProjectPortImport(name: "扫描名称", directory: "/tmp/.", ports: [], existing: [project])
-        try expect(draft.project == project, "canonical directory reuses saved project")
-        try expect(try ProjectPortImport(name: "新项目", directory: "/tmp", ports: [], existing: []).project.tasks.isEmpty,
-                   "directory can be collected without inventing a task")
+        func container(directory: String?) -> PortInfo {
+            PortInfo(port: 3000, processName: "docker", pid: 0, directory: directory, command: nil,
+                     executable: nil, projectDirectory: directory, projectRootDirectory: directory,
+                     projectName: "扫描名称", serviceName: nil, containerID: "container", containerName: nil,
+                     composeProject: nil, composeService: nil, cpuPercent: nil, memoryBytes: nil, uptimeSeconds: nil)
+        }
+        let draft = try ProjectPortImport(port: container(directory: "/tmp/."), existing: [project])
+        try expect(draft.project == project && draft.note.contains("未生成任务"), "canonical directory reuses saved project without inventing a Docker task")
+        let unknown = try ProjectPortImport(port: container(directory: nil), existing: [project])
+        try expect(unknown.project.directory.isEmpty && unknown.project.tasks.isEmpty && unknown.note.contains("手动选择"),
+                   "unknown directory requires selection instead of guessing a project")
         let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("DevRadar 收藏验证 \(UUID())")
         let module = workspace.appendingPathComponent("backend")
         try FileManager.default.createDirectory(at: module, withIntermediateDirectories: true)
@@ -70,23 +77,32 @@ struct ProjectPortImportTests {
         try process.run()
         defer { if process.isRunning { process.terminate(); process.waitUntilExit() } }
         try waitUntilReady(readyFile, process: process)
-        var pathBytes = [CChar](repeating: 0, count: 4096)
-        guard proc_pidpath(process.processIdentifier, &pathBytes, UInt32(pathBytes.count)) > 0 else {
-            throw ProjectError.message("无法读取验证进程路径")
+        func port(_ number: Int, owner: Process, directory: URL) throws -> PortInfo {
+            let pid = Int(owner.processIdentifier)
+            guard let identity = ProcessIdentity.read(pid: pid) else { throw ProjectError.message("无法读取验证进程身份") }
+            return PortInfo(port: number, processName: "python3", pid: pid, directory: directory.path,
+                            command: "python3", executable: identity.executable, projectDirectory: directory.path,
+                            projectRootDirectory: workspace.path, projectName: "收藏验证", serviceName: nil,
+                            containerID: nil, containerName: nil, composeProject: nil, composeService: nil,
+                            cpuPercent: nil, memoryBytes: nil, uptimeSeconds: nil, processIdentity: identity)
         }
-        let processExecutable = String(cString: pathBytes)
-        func port(_ number: Int, owner: Process? = nil, directory: URL? = nil) -> PortInfo {
-            PortInfo(port: number, processName: "python3", pid: Int((owner ?? process).processIdentifier), directory: (directory ?? module).path,
-                     command: "python3", executable: processExecutable, projectDirectory: module.path,
-                     projectRootDirectory: workspace.path, projectName: "收藏验证", serviceName: nil,
-                     containerID: nil, containerName: nil, composeProject: nil, composeService: nil,
-                     cpuPercent: nil, memoryBytes: nil, uptimeSeconds: nil)
-        }
-        let collected = try ProjectPortImport(name: "收藏验证", directory: workspace.path, ports: [port(8080), port(8081)], existing: [])
-        try expect(collected.project.tasks.count == 1, "multiple ports from one live process create one task")
+        let backendPort = try port(8080, owner: process, directory: module)
+        let sameName = ManagedProject(name: "收藏验证", directory: "/tmp")
+        let collected = try ProjectPortImport(port: backendPort, existing: [sameName])
+        try expect(collected.project.id != sameName.id && collected.project.directory == workspace.resolvingSymlinksInPath().path
+                   && collected.project.name == "收藏验证", "different directories with the same name remain separate")
+        try expect(collected.project.tasks.count == 1 && collected.project.tasks[0].command.contains("time.sleep(30)"),
+                   "only the selected process is collected")
         try expect(collected.project.tasks.first?.directory == "backend", "task retains relative working directory")
-        let repeated = try ProjectPortImport(name: "扫描名称", directory: workspace.path, ports: [port(8080)], existing: [collected.project])
-        try expect(repeated.project == collected.project, "collecting again preserves identity and avoids duplicate tasks")
+        var saved = collected.project
+        saved.name = "自定义项目名"
+        let repeated = try ProjectPortImport(port: port(8081, owner: process, directory: module), existing: [saved])
+        try expect(repeated.project == saved && repeated.note.contains("未重复添加"),
+                   "another port of the same process preserves project identity, custom name and task")
+        var stale = backendPort
+        stale.processIdentity = ProcessIdentity(executable: backendPort.executable!, startedAtSeconds: 0, startedAtMicroseconds: 0)
+        try expect(try ProjectPortImport(port: stale, existing: []).project.tasks.isEmpty,
+                   "a reused PID with the same executable and directory must not supply a command")
         let frontend = workspace.appendingPathComponent("frontend")
         try FileManager.default.createDirectory(at: frontend, withIntermediateDirectories: true)
         let frontendProcess = Process()
@@ -98,23 +114,26 @@ struct ProjectPortImportTests {
         try frontendProcess.run()
         defer { if frontendProcess.isRunning { frontendProcess.terminate(); frontendProcess.waitUntilExit() } }
         try waitUntilReady(frontendReady, process: frontendProcess)
-        let services = [port(8080), port(8081), port(5189, owner: frontendProcess, directory: frontend)]
-        let multiple = try ProjectPortImport(name: "收藏验证", directory: workspace.path, ports: services, existing: [collected.project])
-        try expect(multiple.project.tasks.count == 2 && multiple.project.tasks.first == collected.project.tasks.first,
-                   "multiple process commands are imported without replacing an existing task")
+        let frontendPort = try port(5189, owner: frontendProcess, directory: frontend)
+        let frontendOnly = try ProjectPortImport(port: frontendPort, existing: [])
+        try expect(frontendOnly.project.tasks.map(\.directory) == ["frontend"], "a sibling process is not imported automatically")
+        let multiple = try ProjectPortImport(port: frontendPort, existing: [sameName, saved])
+        try expect(multiple.project.id == saved.id && multiple.project.name == saved.name
+                   && multiple.project.tasks.count == 2 && multiple.project.tasks.first == saved.tasks.first,
+                   "collecting another module appends its task to the same project without replacing an existing task")
         try expect(multiple.project.tasks.map(\.directory) == ["backend", "frontend"], "each imported command keeps its own module directory")
         try expect(multiple.project.tasks[0].command != multiple.project.tasks[1].command && multiple.project.tasks[1].command.contains("time.sleep(31)"),
                    "distinct recognized arguments reach the corresponding task")
-        let multipleAgain = try ProjectPortImport(name: "扫描名称", directory: workspace.path, ports: services, existing: [multiple.project])
-        try expect(multipleAgain.project == multiple.project, "repeated multi-command collection remains unchanged")
+        let multipleAgain = try ProjectPortImport(port: backendPort, existing: [multiple.project])
+        try expect(multipleAgain.project == multiple.project, "repeated collection keeps all existing tasks")
         let store = ProjectStore(url: workspace.appendingPathComponent("projects.json"))
         try expect(!FileManager.default.fileExists(atPath: store.url.path), "preview does not persist configuration")
         try ProjectStore.validate(multiple.project, among: [])
         try store.save([multiple.project])
         try expect(try store.load() == [multiple.project], "all recognized commands survive confirmation and reload")
         process.terminate(); process.waitUntilExit()
-        let exited = try ProjectPortImport(name: "已退出", directory: workspace.path, ports: [port(8080)], existing: [])
+        let exited = try ProjectPortImport(port: backendPort, existing: [])
         try expect(exited.project.tasks.isEmpty && exited.note.contains("未生成任务"), "exited process is explicitly reported")
-        print("ProjectPortImport: argument parsing, shell quoting, command eligibility, duplicate tasks and project reuse passed")
+        print("ProjectPortImport: argument parsing, shell quoting, single process selection, project grouping and deduplication passed")
     }
 }
